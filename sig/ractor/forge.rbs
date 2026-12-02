@@ -1,6 +1,30 @@
-module Ractor
+class Ractor
   module Forge
     VERSION: String
-    # See the writing guide of rbs: https://github.com/ruby/rbs#guides
+
+    class Error < StandardError
+    end
+
+    class ClosedError < Error
+    end
+
+    class TaskError < Error
+      attr_reader task_id: Integer
+      attr_reader original_class: String
+      attr_reader original_backtrace: Array[String]?
+    end
+
+    class Future[Output]
+      def value: (?timeout: Numeric) -> Output?
+      def complete?: () -> bool
+    end
+
+    class Pool[Input, Output]
+      def initialize: (size: Integer, ?capacity: Integer) { (Input) -> Output } -> void
+      def submit: (Input, ?timeout: Numeric) -> Future[Output]?
+      def shutdown: () -> self
+      def state: () -> Symbol
+      def metrics: () -> Hash[Symbol, untyped]
+    end
   end
 end

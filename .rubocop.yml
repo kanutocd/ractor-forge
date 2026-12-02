@@ -1,5 +1,14 @@
 AllCops:
-  TargetRubyVersion: 3.2
+  TargetRubyVersion: 4.0
+
+Metrics/ClassLength:
+  Max: 160
+
+Metrics/MethodLength:
+  Max: 16
+
+Metrics/AbcSize:
+  Max: 20
 
 Style/StringLiterals:
   EnforcedStyle: double_quotes
