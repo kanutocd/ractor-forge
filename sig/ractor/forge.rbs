@@ -11,6 +11,9 @@ class Ractor
     class StateError < Error
     end
 
+    class StartupError < Error
+    end
+
     class CancelledError < Error
     end
 

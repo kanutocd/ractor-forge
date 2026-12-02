@@ -54,6 +54,9 @@ accepted work. Calling `shutdown` before `start` moves directly to `:stopped`.
 Submitting before `start` raises `StateError`; submitting after shutdown starts
 raises `ClosedError`. `close` is an alias for `shutdown`, and `pool.size` returns
 the configured worker count.
+`start` waits until the worker pipeline and feeder are established. If worker
+startup fails, it joins the dispatcher, settles accepted futures, and raises
+`StartupError` with the startup exception as its cause.
 
 The default `on_error: :fail_fast` fails the pool on the first job error. The
 failing future raises `TaskError`; other outstanding futures raise

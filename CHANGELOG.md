@@ -7,3 +7,6 @@
 - Add contract tests for lifecycle transitions, failure policies, and metric invariants.
 - Add scaffold files.
 - Expose the configured worker count through `Pool#size` and add `Pool#close` as a `shutdown` alias.
+- Harden pipeline startup and teardown, joining owned workers and waking submitters when shutdown begins.
+- Raise `StartupError` after partial startup cleanup and settle accepted futures on startup failure.
+- Test partial worker startup, source and terminal failures, and concurrent lifecycle calls.

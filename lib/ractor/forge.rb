@@ -11,6 +11,8 @@ class Ractor
 
     class StateError < Error; end
 
+    class StartupError < Error; end
+
     class CancelledError < Error; end
 
     # Reports a task failure while preserving its class and original backtrace.
@@ -184,7 +186,9 @@ class Ractor
         @queue = SizedQueue.new(capacity)
         @mutex = Mutex.new
         @capacity_condition = ConditionVariable.new
+        @startup_condition = ConditionVariable.new
         @state = :initialized
+        @startup_result = :pending
         @next_id = 0
         @futures = {}
         @metrics = Metrics.new(size)
@@ -194,17 +198,14 @@ class Ractor
       # Starts the worker pipeline. Calling twice, or starting after stop,
       # raises StateError.
       def start
-        @mutex.synchronize do
-          raise StateError, "cannot start pool in #{@state} state" unless @state == :initialized
+        @mutex.synchronize { start_dispatcher }
 
-          @state = :running
-          @metrics.start
-          @dispatcher = Thread.new { dispatch }
-        rescue Exception # rubocop:disable Lint/RescueException
-          @state = :failed
-          @capacity_condition.broadcast
-          raise
+        startup_error = wait_for_startup
+        if startup_error
+          @dispatcher&.join
+          raise StartupError, "pool startup failed: #{startup_error.message}", cause: startup_error
         end
+
         self
       end
 
@@ -252,6 +253,30 @@ class Ractor
       end
 
       private
+
+      def start_dispatcher
+        raise StateError, "cannot start pool in #{@state} state" unless @state == :initialized
+
+        @state = :running
+        begin
+          @metrics.start
+          @dispatcher = Thread.new { dispatch }
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          @state = :failed
+          @startup_result = :failed
+          @startup_error = e
+          @capacity_condition.broadcast
+          @startup_condition.broadcast
+          raise StartupError, "pool startup failed: #{e.message}", cause: e
+        end
+      end
+
+      def wait_for_startup
+        @mutex.synchronize do
+          @startup_condition.wait(@mutex) while @startup_result == :pending
+          @startup_error if @startup_result == :failed
+        end
+      end
 
       def validate_options!(size, capacity, on_error, work)
         raise ArgumentError, "size must be a positive Integer" unless size.is_a?(Integer) && size.positive?
@@ -311,13 +336,33 @@ class Ractor
       end
 
       def dispatch
-        source = QueueSource.new(@queue)
+        source = QueueSource.new(@queue, on_start: -> { mark_started })
         Ractor::Pipeline.stream(source)
                         .pipe(lanes: @size, &@worker)
                         .each { |outcome| receive_outcome(outcome) }
         @mutex.synchronize { @state = :stopped unless @state == :failed }
       rescue Exception => e # rubocop:disable Lint/RescueException
+        mark_startup_failed(e)
         fail_pool(e)
+      end
+
+      def mark_started
+        @mutex.synchronize do
+          return unless @startup_result == :pending
+
+          @startup_result = :started
+          @startup_condition.broadcast
+        end
+      end
+
+      def mark_startup_failed(error)
+        @mutex.synchronize do
+          return unless @startup_result == :pending
+
+          @startup_result = :failed
+          @startup_error = error
+          @startup_condition.broadcast
+        end
       end
 
       def receive_outcome(outcome)
@@ -360,11 +405,15 @@ class Ractor
 
     # Adapts the bounded submission queue to the pipeline's Enumerable source.
     class QueueSource
-      def initialize(queue)
+      def initialize(queue, on_start: nil)
         @queue = queue
+        @on_start = on_start
       end
 
       def each
+        # The pipeline starts its feeder only after every worker Ractor has
+        # been created and wired. This is the Pool's startup-ready boundary.
+        @on_start&.call
         loop do
           item = @queue.pop
           break if item.nil?
