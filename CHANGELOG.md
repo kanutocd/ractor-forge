@@ -18,3 +18,4 @@
 - Test cancellation before start, during queued and active work, during fail-fast, and repeated cancellation.
 - Expose Ractor-reported active workers and document throughput and service-time metric definitions.
 - Test immutable metric snapshots across lifecycle and outcome states, including concurrent reads.
+- Pin the `ractor-pipeline` fork revision and add explicit Ractor message-copy compatibility coverage.
