@@ -107,6 +107,8 @@ each snapshot:
 submitted = completed + failed + cancelled + in_flight
 ```
 
+Explore the runnable [examples](examples/README.md) for complete usage scenarios.
+
 ## Cancellation
 
 `shutdown` is a graceful drain. `cancel(reason:)` stops admission, settles all
