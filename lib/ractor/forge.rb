@@ -102,18 +102,22 @@ class Ractor
 
       def finish(status, service_time)
         case status
-        when :completed then @completed += 1
-        when :failed then @failed += 1
+        when :completed
+          @completed += 1
+          @service_time += service_time
+        when :failed
+          @failed += 1
+          @service_time += service_time
         when :cancelled then @cancelled += 1
         end
-        @service_time += service_time
       end
 
-      def snapshot(state:, queue_depth:, in_flight:)
+      def snapshot(state:, queue_depth:, in_flight:, active_workers:)
         elapsed = @started_at ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at : 0.0
         {
           state:,
           workers: @workers,
+          active_workers:,
           queue_depth:,
           submitted: @submitted,
           completed: @completed,
@@ -161,10 +165,10 @@ class Ractor
       def self.execute(config, job, worker_control, started)
         task_id, input, result_port, cancellation_port = job
         context = TaskContext.new(cancellation_port, worker_control) if config.accepts_context
+        return cancelled(task_id, started) if cancellation_port.closed?
 
-        # Deliver each value on its task-owned port so transfer errors retain
-        # the task ID instead of surfacing later as an unattributed pipeline error.
-        result = config.accepts_context ? config.work.call(input, context) : config.work.call(input)
+        report_running(config.context_port, task_id)
+        result = run_work(config, input, context)
         return cancelled(task_id, started) if cancellation_port.closed?
 
         result_port << result
@@ -175,6 +179,16 @@ class Ractor
         return cancelled(task_id, started) if cancellation_port.closed?
 
         failure(task_id, e, elapsed(started))
+      end
+
+      def self.report_running(context_port, task_id)
+        context_port << [:running, task_id]
+      end
+
+      def self.run_work(config, input, context)
+        # Deliver each value on its task-owned port so transfer errors retain
+        # the task ID instead of surfacing later as an unattributed pipeline error.
+        config.accepts_context ? config.work.call(input, context) : config.work.call(input)
       end
 
       def self.notify_finished(context_port, task_id)
@@ -204,9 +218,14 @@ class Ractor
       def initialize
         @port = Ractor::Port.new
         @mutex = Mutex.new
-        @active = {}
+        @contexts = {}
+        @running = {}
         @reason = nil
         @thread = nil
+      end
+
+      def active_workers
+        @mutex.synchronize { @running.size }
       end
 
       def start
@@ -216,7 +235,7 @@ class Ractor
       def cancel(reason)
         active, cancellation_reason = @mutex.synchronize do
           @reason ||= reason
-          [@active.values.dup, @reason]
+          [@contexts.values.dup, @reason]
         end
         signal(active, cancellation_reason)
       end
@@ -249,21 +268,35 @@ class Ractor
       def handle(message)
         type, task_id, worker_port, cancellation_port = message
         case type
-        when :finished
-          return @mutex.synchronize { @active.delete(task_id) }
+        when :finished then handle_finished(task_id)
+        when :running then handle_running(task_id)
+        else handle_start(task_id, worker_port, cancellation_port)
         end
+      rescue Ractor::ClosedError
+        nil
+      end
 
+      def handle_finished(task_id)
+        @mutex.synchronize do
+          @contexts.delete(task_id)
+          @running.delete(task_id)
+        end
+      end
+
+      def handle_running(task_id)
+        @mutex.synchronize { @running[task_id] = true if @contexts.key?(task_id) }
+      end
+
+      def handle_start(task_id, worker_port, cancellation_port)
         directive = @mutex.synchronize do
           if @reason
             @reason
           else
-            @active[task_id] = [worker_port, cancellation_port]
+            @contexts[task_id] = [worker_port, cancellation_port]
             :run
           end
         end
         worker_port << directive
-      rescue Ractor::ClosedError
-        nil
       end
 
       def signal(active, reason)
@@ -608,7 +641,10 @@ class Ractor
 
       def metrics
         @mutex.synchronize do
-          @metrics.snapshot(state: @state, queue_depth: @queue.size, in_flight: @futures.size)
+          @metrics.snapshot(
+            state: @state, queue_depth: @queue.size, in_flight: @futures.size,
+            active_workers: @context_monitor.active_workers
+          )
         end
       end
 

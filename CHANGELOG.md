@@ -16,3 +16,5 @@
 - Test concurrent task failures, queued cancellation, uncopyable results, and submitters blocked when a failure occurs.
 - Add idempotent `Pool#cancel`, cooperative `TaskContext` checkpoints, cancellation reasons, and cancellation propagation to queued and running tasks.
 - Test cancellation before start, during queued and active work, during fail-fast, and repeated cancellation.
+- Expose Ractor-reported active workers and document throughput and service-time metric definitions.
+- Test immutable metric snapshots across lifecycle and outcome states, including concurrent reads.

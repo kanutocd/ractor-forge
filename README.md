@@ -91,9 +91,15 @@ outside its Ractor.
 `shutdown` stops accepting submissions, finishes all accepted tasks, and waits
 for the worker pipeline to exit. It is safe to call repeatedly. `metrics`
 returns a frozen snapshot with `submitted`, `completed`, `failed`, `cancelled`,
-and `in_flight` counts, plus queue depth, throughput, and average service time.
+`in_flight`, `active_workers`, and `queue_depth`, plus throughput and average
+service time. `workers` is the configured pool size; `active_workers` counts
+workers currently executing user work; and `queue_depth` counts tasks in the
+Pool input queue. `in_flight` counts accepted tasks without a terminal outcome.
 `completed` counts successful tasks; `failed` and `cancelled` count futures
-settled with those outcomes. At each snapshot:
+settled with those outcomes. Throughput is completed tasks divided by elapsed
+monotonic time since `start`. Average service time is the arithmetic mean of
+observed execution times for completed and failed tasks; cancellations are
+excluded. Before start, both rate and average are zero. At each snapshot:
 
 ```text
 submitted = completed + failed + cancelled + in_flight
