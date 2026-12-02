@@ -87,29 +87,42 @@ class Ractor
 
     # Converts one worker invocation into a result or a pipeline failure.
     class Worker
-      def self.call(work, on_error, task_id, input)
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        begin
-          [:ok, task_id, work.call(input), nil, nil,
-           Process.clock_gettime(Process::CLOCK_MONOTONIC) - started]
-        rescue StandardError => e
-          duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-          if on_error == :fail_fast
-            raise TaskFailure.new(
-              task_id, e.class.name || e.class.to_s, e.message, e.backtrace, duration
-            )
-          end
-
-          [:error, task_id, e.class.name || e.class.to_s, e.message, e.backtrace, duration]
+      def self.build_proc(work, on_error)
+        Ractor.shareable_proc do |(task_id, input, result_port)|
+          Ractor::Forge::Worker.call(work, on_error, task_id, input, result_port)
         end
+      end
+
+      def self.call(work, on_error, task_id, input, result_port)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        # Deliver each value on its task-owned port so transfer errors retain
+        # the task ID instead of surfacing later as an unattributed pipeline error.
+        result_port << work.call(input)
+        [:ok, task_id, nil, nil, nil, elapsed(started)]
+      rescue StandardError => e
+        failure(on_error, task_id, e, elapsed(started))
+      end
+
+      def self.elapsed(started)
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      end
+
+      def self.failure(on_error, task_id, error, duration)
+        original_class = error.class.name || error.class.to_s
+        if on_error == :fail_fast
+          raise TaskFailure.new(task_id, original_class, error.message, error.backtrace, duration)
+        end
+
+        [:error, task_id, original_class, error.message, error.backtrace, duration]
       end
     end
 
     # A single task's eventual value or failure.
     class Future
-      def initialize(pool, task_id)
+      def initialize(pool, task_id, result_port)
         @pool = pool
         @task_id = task_id
+        @result_port = result_port
         @mutex = Mutex.new
         @condition = ConditionVariable.new
         @complete = false
@@ -150,7 +163,16 @@ class Ractor
       end
 
       def reject(error, status: :failed, service_time: 0.0)
-        finish(status, service_time) { @error = error }
+        finish(status, service_time) do
+          @error = error
+          @result_port = nil
+        end
+      end
+
+      def receive_result
+        port = @result_port
+        @result_port = nil
+        port.receive
       end
 
       def finish(status, service_time)
@@ -182,7 +204,7 @@ class Ractor
         @size = size
         @capacity = capacity
         @on_error = on_error
-        @worker = worker_proc(Ractor.shareable_proc(&work), on_error)
+        @worker = Worker.build_proc(Ractor.shareable_proc(&work), on_error)
         @queue = SizedQueue.new(capacity)
         @mutex = Mutex.new
         @capacity_condition = ConditionVariable.new
@@ -192,6 +214,7 @@ class Ractor
         @next_id = 0
         @futures = {}
         @metrics = Metrics.new(size)
+        @outcome_acks = Queue.new
         @dispatcher = nil
       end
 
@@ -291,12 +314,6 @@ class Ractor
         raise ArgumentError, "timeout must be a non-negative number" unless timeout.is_a?(Numeric) && timeout >= 0
       end
 
-      def worker_proc(work, on_error)
-        Ractor.shareable_proc do |(task_id, input)|
-          Worker.call(work, on_error, task_id, input)
-        end
-      end
-
       def register_future(deadline, input)
         @mutex.synchronize do
           wait_for_capacity(deadline)
@@ -306,10 +323,11 @@ class Ractor
           ensure_running!
 
           task_id = (@next_id += 1)
-          future = Future.__send__(:new, self, task_id)
+          result_port = Ractor::Port.new
+          future = Future.__send__(:new, self, task_id, result_port)
           @futures[task_id] = future
           @metrics.submitted
-          @queue.push([task_id, input])
+          @queue.push([task_id, input, result_port])
           [task_id, future]
         end
       end
@@ -336,7 +354,7 @@ class Ractor
       end
 
       def dispatch
-        source = QueueSource.new(@queue, on_start: -> { mark_started })
+        source = QueueSource.for_pool(@queue, @size, @on_error, @outcome_acks) { mark_started }
         Ractor::Pipeline.stream(source)
                         .pipe(lanes: @size, &@worker)
                         .each { |outcome| receive_outcome(outcome) }
@@ -368,14 +386,18 @@ class Ractor
       def receive_outcome(outcome)
         status, task_id, value, detail, trace, duration = outcome
         future = @mutex.synchronize { @futures[task_id] }
-        return unless future
+        unless future
+          @outcome_acks << true if @on_error == :fail_fast
+          return
+        end
 
         if status == :ok
-          future.__send__(:resolve, value, service_time: duration)
+          future.__send__(:resolve, future.__send__(:receive_result), service_time: duration)
         else
           error = TaskError.new(task_id, value, detail, trace)
           future.__send__(:reject, error, status: :failed, service_time: duration)
         end
+        @outcome_acks << true if @on_error == :fail_fast
       end
 
       def fail_pool(error)
@@ -405,20 +427,39 @@ class Ractor
 
     # Adapts the bounded submission queue to the pipeline's Enumerable source.
     class QueueSource
-      def initialize(queue, on_start: nil)
+      def self.for_pool(queue, workers, on_error, acknowledgements, &on_start)
+        fail_fast = on_error == :fail_fast
+        window = workers if fail_fast
+        acknowledgements = nil unless fail_fast
+        new(queue, on_start:, window:, acknowledgements:)
+      end
+
+      def initialize(queue, on_start: nil, window: nil, acknowledgements: nil)
         @queue = queue
         @on_start = on_start
+        @window = window
+        @acknowledgements = acknowledgements
       end
 
       def each
         # The pipeline starts its feeder only after every worker Ractor has
         # been created and wired. This is the Pool's startup-ready boundary.
         @on_start&.call
+        outstanding = 0
         loop do
           item = @queue.pop
           break if item.nil?
 
           yield item
+          next unless @window
+
+          outstanding += 1
+          next unless outstanding >= @window
+
+          # In fail-fast mode, don't let accepted-but-unstarted work accumulate
+          # in the pipeline's push links ahead of a possible task failure.
+          @acknowledgements.pop
+          outstanding -= 1
         end
       end
     end

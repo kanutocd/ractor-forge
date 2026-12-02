@@ -54,8 +54,9 @@ memory.
 
 `Future#value` waits for the result. It accepts an optional timeout in seconds;
 it returns `nil` if the task has not completed by then. A task that raises a
-`StandardError` causes `value` to raise `Ractor::Forge::TaskError`, which
-provides `task_id`, `original_class`, and `original_backtrace`.
+`StandardError` or a result that cannot be copied across a Ractor boundary
+causes `value` to raise `Ractor::Forge::TaskError`, which provides `task_id`,
+`original_class`, and `original_backtrace`.
 
 Pools have explicit states: `:initialized`, `:running`, `:stopping`, `:stopped`,
 and `:failed`. Construction does not start workers. Call `start` before
@@ -69,8 +70,9 @@ startup fails, it joins the dispatcher, settles accepted futures, and raises
 `StartupError` with the startup exception as its cause.
 
 The default `on_error: :fail_fast` fails the pool on the first job error. The
-failing future raises `TaskError`; other outstanding futures raise
-`CancelledError`, and their work is asked to stop. Select `on_error: :continue`
+failing future raises `TaskError`; accepted tasks that have not started are
+cancelled, and other outstanding futures raise `CancelledError`. Select
+`on_error: :continue`
 to isolate a task error to that future and continue processing later jobs:
 
 ```ruby

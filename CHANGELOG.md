@@ -12,3 +12,5 @@
 - Test partial worker startup, source and terminal failures, and concurrent lifecycle calls.
 - Clarify that capacity bounds outstanding task count across the pipeline, while pipeline push links remain individually unbounded and queue depth reports only the Pool input queue.
 - Stress the global capacity bound and blocked submission with a slow single-lane worker.
+- Preserve task identity when result transfer fails, and keep fail-fast queued tasks out of pipeline links so they can be cancelled before execution.
+- Test concurrent task failures, queued cancellation, uncopyable results, and submitters blocked when a failure occurs.

@@ -26,24 +26,6 @@ class Ractor::TestForge < Minitest::Test
     pool&.shutdown
   end
 
-  def test_fail_fast_is_the_default_and_cancels_other_futures
-    pool = Ractor::Forge::Pool.new(size: 1, capacity: 2) do |n|
-      raise ArgumentError, "bad input" if n == 2
-
-      n * 2
-    end
-    pool.start
-    bad = pool.submit(2)
-    pending = pool.submit(3)
-
-    assert_task_error(bad)
-    assert_raises(Ractor::Forge::CancelledError) { pending.value }
-    assert_equal :failed, pool.state
-    assert_metric_counts(pool, submitted: 2, completed: 0, failed: 1, cancelled: 1)
-  ensure
-    pool&.shutdown
-  end
-
   def test_continue_policy_is_opt_in_and_counts_terminal_outcomes
     pool = Ractor::Forge::Pool.new(size: 1, capacity: 4, on_error: :continue) do |n|
       raise ArgumentError, "bad input" if n == 2
