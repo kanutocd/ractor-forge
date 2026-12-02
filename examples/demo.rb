@@ -67,7 +67,7 @@ section "fail-fast: one job error cancels other outstanding futures" do
     input
   end
   pool.start
-  futures = [:bad, :not_started, :also_not_started].map { |input| pool.submit(input) }
+  futures = %i[bad not_started also_not_started].map { |input| pool.submit(input) }
 
   outcomes = futures.map do |future|
     future.value
@@ -162,8 +162,9 @@ section "CPU work: compare serial and pooled execution" do
 
   raise "serial and pooled results differ" unless parallel_results == serial_results
 
-  printf "serial: %.3fs; pool: %.3fs; observed speedup: %.2fx\n",
-         serial_seconds, parallel_seconds, serial_seconds / parallel_seconds
+  printf "serial: %<serial>.3fs; pool: %<pool>.3fs; observed speedup: %<speedup>.2fx\n",
+         serial: serial_seconds, pool: parallel_seconds,
+         speedup: serial_seconds / parallel_seconds
   puts "Illustrative only: timings depend on Ruby, CPU, and system load."
 end
 
