@@ -10,6 +10,8 @@ Requires Ruby 4.0 or newer. Ruby's Ractor API and this project are experimental.
 CI requires Ruby 4.0.6 and tracks Ruby 4.1 preview as an allowed-to-fail job;
 the suite checks Ractor shareability and task behavior on each CI runtime.
 
+See the [generated API reference](https://kanutocd.github.io/ractor-forge/).
+
 ## Usage
 
 ```ruby
