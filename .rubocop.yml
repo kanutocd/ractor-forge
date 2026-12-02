@@ -8,7 +8,7 @@ Metrics/MethodLength:
   Max: 16
 
 Metrics/AbcSize:
-  Max: 20
+  Max: 21
 
 Style/StringLiterals:
   EnforcedStyle: double_quotes

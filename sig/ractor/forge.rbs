@@ -8,6 +8,12 @@ class Ractor
     class ClosedError < Error
     end
 
+    class StateError < Error
+    end
+
+    class CancelledError < Error
+    end
+
     class TaskError < Error
       attr_reader task_id: Integer
       attr_reader original_class: String
@@ -20,9 +26,12 @@ class Ractor
     end
 
     class Pool[Input, Output]
-      def initialize: (size: Integer, ?capacity: Integer) { (Input) -> Output } -> void
+      def initialize: (size: Integer, ?capacity: Integer, ?on_error: :fail_fast | :continue) { (Input) -> Output } -> void
+      attr_reader size: Integer
+      def start: () -> self
       def submit: (Input, ?timeout: Numeric) -> Future[Output]?
       def shutdown: () -> self
+      def close: () -> self
       def state: () -> Symbol
       def metrics: () -> Hash[Symbol, untyped]
     end

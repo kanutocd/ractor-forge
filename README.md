@@ -7,6 +7,8 @@ topology and demand scheduling are provided by
 [`ractor-pipeline`](https://github.com/kanutocd/ractor-pipeline).
 
 Requires Ruby 4.0 or newer. Ruby's Ractor API and this project are experimental.
+CI requires Ruby 4.0.6 and tracks Ruby 4.1 preview as an allowed-to-fail job;
+the suite checks Ractor shareability and task behavior on each CI runtime.
 
 ## Development setup
 
@@ -19,10 +21,12 @@ then `bundle exec rake`.
 ```ruby
 require "ractor/forge"
 
-pool = Ractor::Forge::Pool.new(size: 4, capacity: 16) do |input|
+pool = Ractor::Forge::Pool.new(size: 4, capacity: 16, on_error: :fail_fast) do |input|
   expensive_cpu_work(input)
 end
 
+pool.state #=> :initialized
+pool.start
 futures = (1..10).map { |n| pool.submit(n) }
 results = futures.map(&:value)
 
@@ -43,6 +47,26 @@ it returns `nil` if the task has not completed by then. A task that raises a
 `StandardError` causes `value` to raise `Ractor::Forge::TaskError`, which
 provides `task_id`, `original_class`, and `original_backtrace`.
 
+Pools have explicit states: `:initialized`, `:running`, `:stopping`, `:stopped`,
+and `:failed`. Construction does not start workers. Call `start` before
+submitting jobs. `shutdown` is idempotent; it stops admission and drains
+accepted work. Calling `shutdown` before `start` moves directly to `:stopped`.
+Submitting before `start` raises `StateError`; submitting after shutdown starts
+raises `ClosedError`. `close` is an alias for `shutdown`, and `pool.size` returns
+the configured worker count.
+
+The default `on_error: :fail_fast` fails the pool on the first job error. The
+failing future raises `TaskError`; other outstanding futures raise
+`CancelledError`, and their work is asked to stop. Select `on_error: :continue`
+to isolate a task error to that future and continue processing later jobs:
+
+```ruby
+pool = Ractor::Forge::Pool.new(size: 4, on_error: :continue) do |input|
+  parse_and_transform(input)
+end
+pool.start
+```
+
 The work block must be Ractor-shareable. Inputs and successful results are sent
 across Ractor boundaries using Ruby's normal copying rules, so results must be
 sendable. The block should perform CPU work and avoid relying on mutable state
@@ -50,17 +74,31 @@ outside its Ractor.
 
 `shutdown` stops accepting submissions, finishes all accepted tasks, and waits
 for the worker pipeline to exit. It is safe to call repeatedly. `metrics`
-returns a frozen snapshot with worker count, queue depth, accepted/completed/
-failed counts, in-flight count, average service time, and average throughput
-since pool creation.
+returns a frozen snapshot with `submitted`, `completed`, `failed`, `cancelled`,
+and `in_flight` counts, plus queue depth, throughput, and average service time.
+`completed` counts successful tasks; `failed` and `cancelled` count futures
+settled with those outcomes. At each snapshot:
+
+```text
+submitted = completed + failed + cancelled + in_flight
+```
+
+## Cancellation contract
+
+Pool cancellation is defined to be cooperative: queued tasks do not start, and
+running tasks receive a cancellation context they can check at safe points.
+`shutdown` remains a graceful drain. This release does not yet expose an
+explicit `Pool#cancel` or task cancellation context. Fail-fast stops pipeline
+work after a job error, but cannot forcibly interrupt arbitrary Ruby code
+already executing.
 
 ## Current scope
 
 The first version handles independent jobs in one process. It does not restart
-failed workers, retry jobs, or support priorities, keyed routing, distributed
-execution, or forced cancellation. If the pipeline itself fails, outstanding
-futures fail and the pool enters `:failed` state. Per-job `StandardError`s do
-not stop other jobs.
+failed workers, retry jobs, or support priorities, keyed routing, or distributed
+execution. The `:continue` error policy is opt-in; retries are not automatic.
+If the pipeline itself fails, outstanding futures fail and the pool enters
+`:failed` state.
 
 ## License
 

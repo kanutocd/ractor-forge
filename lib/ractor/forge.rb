@@ -9,6 +9,10 @@ class Ractor
 
     class ClosedError < Error; end
 
+    class StateError < Error; end
+
+    class CancelledError < Error; end
+
     # Reports a task failure while preserving its class and original backtrace.
     class TaskError < Error
       attr_reader :task_id, :original_class, :original_backtrace
@@ -18,6 +22,84 @@ class Ractor
         @original_class = original_class
         @original_backtrace = backtrace
         super("task #{task_id} failed with #{original_class}: #{message}")
+      end
+    end
+
+    # Internal exception used to make the pipeline cancel on the first task error.
+    class TaskFailure < StandardError
+      attr_reader :task_id, :original_class, :original_message, :original_backtrace, :service_time
+
+      def initialize(task_id, original_class, original_message, original_backtrace, service_time)
+        @task_id = task_id
+        @original_class = original_class
+        @original_message = original_message
+        @original_backtrace = original_backtrace
+        @service_time = service_time
+        super("task #{task_id} failed with #{original_class}: #{original_message}")
+      end
+    end
+    private_constant :TaskFailure
+
+    # Counter definitions and snapshots are mutated under the Pool mutex.
+    class Metrics
+      def initialize(workers)
+        @workers = workers
+        @submitted = @completed = @failed = @cancelled = 0
+        @service_time = 0.0
+        @started_at = nil
+      end
+
+      def start
+        @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
+      def submitted
+        @submitted += 1
+      end
+
+      def finish(status, service_time)
+        case status
+        when :completed then @completed += 1
+        when :failed then @failed += 1
+        when :cancelled then @cancelled += 1
+        end
+        @service_time += service_time
+      end
+
+      def snapshot(state:, queue_depth:, in_flight:)
+        elapsed = @started_at ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at : 0.0
+        {
+          state:,
+          workers: @workers,
+          queue_depth:,
+          submitted: @submitted,
+          completed: @completed,
+          failed: @failed,
+          cancelled: @cancelled,
+          in_flight:,
+          throughput_per_second: elapsed.positive? ? @completed / elapsed : 0.0,
+          average_service_time: (@completed + @failed).positive? ? @service_time / (@completed + @failed) : 0.0
+        }.freeze
+      end
+    end
+
+    # Converts one worker invocation into a result or a pipeline failure.
+    class Worker
+      def self.call(work, on_error, task_id, input)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        begin
+          [:ok, task_id, work.call(input), nil, nil,
+           Process.clock_gettime(Process::CLOCK_MONOTONIC) - started]
+        rescue StandardError => e
+          duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+          if on_error == :fail_fast
+            raise TaskFailure.new(
+              task_id, e.class.name || e.class.to_s, e.message, e.backtrace, duration
+            )
+          end
+
+          [:error, task_id, e.class.name || e.class.to_s, e.message, e.backtrace, duration]
+        end
       end
     end
 
@@ -61,23 +143,23 @@ class Ractor
         raise ArgumentError, "timeout must be a non-negative number" unless timeout.is_a?(Numeric) && timeout >= 0
       end
 
-      def resolve(result)
-        finish { @result = result }
+      def resolve(result, service_time:)
+        finish(:completed, service_time) { @result = result }
       end
 
-      def reject(error)
-        finish { @error = error }
+      def reject(error, status: :failed, service_time: 0.0)
+        finish(status, service_time) { @error = error }
       end
 
-      def finish
+      def finish(status, service_time)
         @mutex.synchronize do
           return if @complete
 
           yield
           @complete = true
+          @pool.__send__(:release, @task_id, status, service_time)
           @condition.broadcast
         end
-        @pool.__send__(:release, @task_id)
       end
 
       class << self
@@ -91,23 +173,39 @@ class Ractor
     # shareable; inputs and results cross Ractor boundaries using Ruby's
     # normal Ractor message-copying rules.
     class Pool
-      def initialize(size:, capacity: size * 2, &work)
-        validate_options!(size, capacity, work)
+      attr_reader :size
+
+      def initialize(size:, capacity: size * 2, on_error: :fail_fast, &work)
+        validate_options!(size, capacity, on_error, work)
         @size = size
         @capacity = capacity
-        @worker = worker_proc(Ractor.shareable_proc(&work))
+        @on_error = on_error
+        @worker = worker_proc(Ractor.shareable_proc(&work), on_error)
         @queue = SizedQueue.new(capacity)
         @mutex = Mutex.new
         @capacity_condition = ConditionVariable.new
-        @state = :running
+        @state = :initialized
         @next_id = 0
         @futures = {}
-        @accepted = 0
-        @completed = 0
-        @failed = 0
-        @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        @service_time = 0.0
-        @dispatcher = Thread.new { dispatch }
+        @metrics = Metrics.new(size)
+        @dispatcher = nil
+      end
+
+      # Starts the worker pipeline. Calling twice, or starting after stop,
+      # raises StateError.
+      def start
+        @mutex.synchronize do
+          raise StateError, "cannot start pool in #{@state} state" unless @state == :initialized
+
+          @state = :running
+          @metrics.start
+          @dispatcher = Thread.new { dispatch }
+        rescue Exception # rubocop:disable Lint/RescueException
+          @state = :failed
+          @capacity_condition.broadcast
+          raise
+        end
+        self
       end
 
       # Blocks when capacity accepted tasks are outstanding. A timeout
@@ -115,15 +213,9 @@ class Ractor
       def submit(input, timeout: nil)
         validate_timeout!(timeout)
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
-        task_id, future = register_future(deadline)
+        _, future = register_future(deadline, input)
         return nil unless future
 
-        begin
-          @queue.push([task_id, input])
-        rescue ClosedQueueError
-          reject_future(task_id, ClosedError.new("pool is shutting down"))
-          raise ClosedError, "pool is shutting down"
-        end
         future
       end
 
@@ -131,15 +223,23 @@ class Ractor
       # the worker pipeline to finish. Safe to call more than once.
       def shutdown
         @mutex.synchronize do
-          return self if %i[stopped failed].include?(@state)
+          if @state == :initialized
+            @state = :stopped
+            @queue.close
+            @capacity_condition.broadcast
+            return self
+          end
 
-          @state = :closing
-          @queue.close
-          @capacity_condition.broadcast
+          unless %i[stopped failed].include?(@state)
+            @state = :stopping
+            @queue.close
+            @capacity_condition.broadcast
+          end
         end
-        @dispatcher.join
+        @dispatcher&.join
         self
       end
+      alias close shutdown
 
       def state
         @mutex.synchronize { @state }
@@ -147,26 +247,16 @@ class Ractor
 
       def metrics
         @mutex.synchronize do
-          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at
-          {
-            state: @state,
-            workers: @size,
-            queue_depth: @queue.size,
-            accepted: @accepted,
-            completed: @completed,
-            failed: @failed,
-            in_flight: @futures.size,
-            throughput_per_second: elapsed.positive? ? @completed / elapsed : 0.0,
-            average_service_time: @completed.positive? ? @service_time / @completed : 0.0
-          }.freeze
+          @metrics.snapshot(state: @state, queue_depth: @queue.size, in_flight: @futures.size)
         end
       end
 
       private
 
-      def validate_options!(size, capacity, work)
+      def validate_options!(size, capacity, on_error, work)
         raise ArgumentError, "size must be a positive Integer" unless size.is_a?(Integer) && size.positive?
         raise ArgumentError, "capacity must be a positive Integer" unless capacity.is_a?(Integer) && capacity.positive?
+        raise ArgumentError, "on_error must be :fail_fast or :continue" unless %i[fail_fast continue].include?(on_error)
         raise ArgumentError, "no work block given" unless work
       end
 
@@ -176,50 +266,46 @@ class Ractor
         raise ArgumentError, "timeout must be a non-negative number" unless timeout.is_a?(Numeric) && timeout >= 0
       end
 
-      def worker_proc(work)
+      def worker_proc(work, on_error)
         Ractor.shareable_proc do |(task_id, input)|
-          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          begin
-            [:ok, task_id, work.call(input), nil, nil,
-             Process.clock_gettime(Process::CLOCK_MONOTONIC) - started]
-          rescue StandardError => e
-            [:error, task_id, e.class.name, e.message, e.backtrace,
-             Process.clock_gettime(Process::CLOCK_MONOTONIC) - started]
-          end
+          Worker.call(work, on_error, task_id, input)
         end
       end
 
-      def register_future(deadline)
+      def register_future(deadline, input)
         @mutex.synchronize do
-          while @futures.size >= @capacity
-            raise ClosedError, "pool is not accepting tasks (#{@state})" unless @state == :running
+          wait_for_capacity(deadline)
+          expired = deadline && deadline <= Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return [nil, nil] if @futures.size >= @capacity && @state == :running && expired
 
-            remaining = deadline && deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-            return [nil, nil] if remaining && remaining <= 0
-
-            @capacity_condition.wait(@mutex, remaining)
-          end
-          raise ClosedError, "pool is not accepting tasks (#{@state})" unless @state == :running
+          ensure_running!
 
           task_id = (@next_id += 1)
           future = Future.__send__(:new, self, task_id)
           @futures[task_id] = future
-          @accepted += 1
+          @metrics.submitted
+          @queue.push([task_id, input])
           [task_id, future]
         end
       end
 
-      def reject_future(task_id, error)
-        future = @mutex.synchronize do
-          @accepted -= 1
-          @futures[task_id]
+      def wait_for_capacity(deadline)
+        while @futures.size >= @capacity && @state == :running
+          remaining = deadline && deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return if remaining && remaining <= 0
+
+          @capacity_condition.wait(@mutex, remaining)
         end
-        future&.__send__(:reject, error)
       end
 
-      def release(task_id)
+      def ensure_running!
+        raise StateError, "pool must be started before submit" if @state == :initialized
+        raise ClosedError, "pool is not accepting tasks (#{@state})" unless @state == :running
+      end
+
+      def release(task_id, status, service_time)
         @mutex.synchronize do
-          @futures.delete(task_id)
+          @metrics.finish(status, service_time) if @futures.delete(task_id)
           @capacity_condition.broadcast
         end
       end
@@ -236,19 +322,14 @@ class Ractor
 
       def receive_outcome(outcome)
         status, task_id, value, detail, trace, duration = outcome
-        future = @mutex.synchronize do
-          @completed += 1
-          @service_time += duration
-          @failed += 1 if status == :error
-          @futures[task_id]
-        end
+        future = @mutex.synchronize { @futures[task_id] }
         return unless future
 
         if status == :ok
-          future.__send__(:resolve, value)
+          future.__send__(:resolve, value, service_time: duration)
         else
           error = TaskError.new(task_id, value, detail, trace)
-          future.__send__(:reject, error)
+          future.__send__(:reject, error, status: :failed, service_time: duration)
         end
       end
 
@@ -257,13 +338,23 @@ class Ractor
           @state = :failed
           @queue.close
           @capacity_condition.broadcast
-          @completed += @futures.size
-          @failed += @futures.size
-          @futures.values.dup
+          @futures.to_a
         end
-        failure = Error.new("pool failed: #{error.class}: #{error.message}")
-        failure.set_backtrace(error.backtrace)
-        pending.each { |future| future.__send__(:reject, failure) }
+        pending.each { |task_id, future| reject_after_failure(task_id, future, error) }
+      end
+
+      def reject_after_failure(task_id, future, error)
+        if error.is_a?(TaskFailure) && error.task_id == task_id
+          task_error = TaskError.new(task_id, error.original_class, error.original_message, error.original_backtrace)
+          future.__send__(:reject, task_error, status: :failed, service_time: error.service_time)
+        elsif error.is_a?(TaskFailure)
+          reason = "task #{error.task_id} failed; pool stopped before this task completed"
+          future.__send__(:reject, CancelledError.new(reason), status: :cancelled)
+        else
+          failure = Error.new("pool failed: #{error.class}: #{error.message}")
+          failure.set_backtrace(error.backtrace)
+          future.__send__(:reject, failure, status: :failed)
+        end
       end
     end
 
