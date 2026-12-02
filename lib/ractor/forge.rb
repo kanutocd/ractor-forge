@@ -4,44 +4,101 @@ require "ractor/pipeline"
 require_relative "forge/version"
 
 class Ractor
+  # A bounded, experimental CPU job pool built on persistent Ractor workers.
+  #
+  # Jobs execute in isolated Ractors. The work block must be shareable, and
+  # inputs and results cross Ractor boundaries using Ruby's message-copying
+  # rules. A pool applies backpressure with a global limit on accepted jobs
+  # whose futures have not reached a terminal outcome.
+  #
+  # The supported entry point is {Ractor::Forge::Pool}. Pools are configured
+  # at construction and started explicitly:
+  #
+  #     pool = Ractor::Forge::Pool.new(size: 4, capacity: 16) do |input|
+  #       expensive_cpu_work(input)
+  #     end
+  #     pool.start
+  #     results = inputs.map { |input| pool.submit(input).value }
+  #     pool.shutdown
+  #
+  # Cancellation is cooperative for work that has started. See
+  # {Ractor::Forge::TaskContext}. Ruby's Ractor API and this library are
+  # experimental.
   module Forge
+    # Base class for errors exposed by Ractor Forge.
     class Error < StandardError; end
 
+    # Raised when work is submitted after the pool has stopped accepting jobs.
     class ClosedError < Error; end
 
+    # Raised when a pool operation is invalid for its current lifecycle state.
     class StateError < Error; end
 
+    # Raised when worker-pipeline startup fails. The original startup exception
+    # is available through Ruby's standard {Exception#cause} method.
     class StartupError < Error; end
 
-    # Raised by a future whose task was cancelled.
+    # Raised by {Future#value} when that future is cancelled.
+    #
+    # @attr_reader [String] reason cancellation reason associated with the pool
+    #   or task
     class CancelledError < Error
       attr_reader :reason
 
+      # @param reason [String] human-readable cancellation reason
       def initialize(reason)
         @reason = reason
         super("pool cancelled: #{reason}")
       end
     end
 
-    # Raised by TaskContext#checkpoint! when cooperative cancellation is requested.
+    # Raised by {TaskContext#checkpoint!} when cooperative cancellation is
+    # requested.
+    #
+    # @attr_reader [String] reason reason supplied to {Pool#cancel}
     class CancellationError < Error
       attr_reader :reason
 
+      # @param reason [String] cancellation reason
       def initialize(reason)
         @reason = reason
         super("task cancelled: #{reason}")
       end
     end
 
-    # Cooperative cancellation information passed to context-aware work blocks.
+    # Cooperative cancellation interface passed to context-aware work blocks.
+    #
+    # A work block receives a context when it declares a second positional
+    # parameter or a rest parameter. Check it at safe points; Ractor Forge does
+    # not forcibly interrupt arbitrary Ruby code.
+    #
+    #     pool = Ractor::Forge::Pool.new(size: 2) do |input, context|
+    #       input.each_slice(1_000) do |batch|
+    #         context.checkpoint!
+    #         process_batch(batch)
+    #       end
+    #     end
+    #
+    # Instances are created by the worker runtime and supplied to the block;
+    # applications should not construct them directly.
     class TaskContext
+      # @private
       def initialize(signal_port, reason_port)
         @signal_port = signal_port
         @reason_port = reason_port
       end
 
+      # Whether cancellation has been requested for this job.
+      #
+      # This is a non-blocking poll. Use {#checkpoint!} when work should stop
+      # by raising immediately at a safe point.
+      #
+      # @return [Boolean] `true` after cancellation is signalled
       def cancelled? = @signal_port.closed?
 
+      # The reason for cancellation, or `nil` while the job is not cancelled.
+      #
+      # @return [String, nil] cancellation reason, if present
       def reason
         return unless cancelled?
         return @reason if defined?(@reason)
@@ -51,15 +108,32 @@ class Ractor
         @reason = "pool cancelled"
       end
 
+      # Raises {CancellationError} if cancellation has been requested.
+      #
+      # Place checkpoints between units of work where the application can
+      # safely stop and release its own resources.
+      #
+      # @return [nil] when cancellation has not been requested
+      # @raise [CancellationError] when the pool has requested cancellation
       def checkpoint!
         raise CancellationError, reason if cancelled?
       end
     end
 
-    # Reports a task failure while preserving its class and original backtrace.
+    # Error raised by a future when its job fails.
+    #
+    # The worker's exception is represented by its class name, message, and
+    # backtrace. The original exception object itself does not cross the Ractor
+    # boundary.
+    #
+    # @attr_reader [Integer] task_id identifier assigned to the submitted job
+    # @attr_reader [String] original_class original exception class name
+    # @attr_reader [Array<String>, nil] original_backtrace worker backtrace
     class TaskError < Error
       attr_reader :task_id, :original_class, :original_backtrace
 
+      # Constructed by the pool when a job fails.
+      # @private
       def initialize(task_id, original_class, message, backtrace)
         @task_id = task_id
         @original_class = original_class
@@ -69,6 +143,7 @@ class Ractor
     end
 
     # Carries task failure details into fail-fast settlement on the dispatcher.
+    # @private
     class TaskFailure < StandardError
       attr_reader :task_id, :original_class, :original_message, :original_backtrace, :service_time
 
@@ -83,7 +158,8 @@ class Ractor
     end
     private_constant :TaskFailure
 
-    # Counter definitions and snapshots are mutated under the Pool mutex.
+    # Internal counter definitions and immutable snapshot builder.
+    # @private
     class Metrics
       def initialize(workers)
         @workers = workers
@@ -131,6 +207,7 @@ class Ractor
     end
 
     # Converts one worker invocation into a compact pipeline outcome.
+    # @private
     class Worker
       Config = Data.define(:work, :context_port, :accepts_context)
 
@@ -211,7 +288,8 @@ class Ractor
       end
     end
 
-    # Coordinates a worker start permit and the reason sent to active contexts.
+    # Coordinates worker start permits, active contexts, and cancellation.
+    # @private
     class ContextMonitor
       attr_reader :port
 
@@ -309,8 +387,12 @@ class Ractor
       end
     end
 
-    # A single task's eventual value or failure.
+    # A handle for the eventual result of one submitted job.
+    #
+    # A future is returned by {Pool#submit}. Calling {#value} waits for its job
+    # to settle, while {#complete?} checks its state without blocking.
     class Future
+      # @private
       def initialize(pool, task_id, result_port, cancellation_port)
         @pool = pool
         @task_id = task_id
@@ -321,6 +403,22 @@ class Ractor
         @complete = false
       end
 
+      # Waits for this job to finish and returns its result.
+      #
+      # If the job raises, this method raises the corresponding
+      # {TaskError}. A cancelled job raises {CancelledError}. A timeout returns
+      # `nil` without cancelling or otherwise changing the job; when a job's
+      # actual result is `nil`, use {#complete?} to distinguish it from a
+      # timeout.
+      #
+      # @param timeout [Numeric, nil] maximum wait in seconds; `nil` waits
+      #   without a deadline
+      # @return [Object, nil] job result, or `nil` when the timeout expires
+      # @raise [ArgumentError] if timeout is negative or not numeric
+      # @raise [TaskError] if the job raises a `StandardError` or its result
+      #   cannot cross a Ractor boundary
+      # @raise [CancelledError] if the job is cancelled
+      # @raise [Error] if the pipeline fails before the job settles
       def value(timeout: nil)
         validate_timeout!(timeout)
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
@@ -339,6 +437,12 @@ class Ractor
         end
       end
 
+      # Whether this future has reached a terminal outcome.
+      #
+      # Completed, failed, and cancelled futures are all complete. This method
+      # does not wait for an unfinished job.
+      #
+      # @return [Boolean] `true` after the result or error has been recorded
       def complete?
         @mutex.synchronize { @complete }
       end
@@ -391,6 +495,7 @@ class Ractor
     end
 
     # Admission and settlement methods shared by Pool's public API and Future.
+    # @private
     module PoolAdmission
       private
 
@@ -448,7 +553,23 @@ class Ractor
     end
 
     # Cancellation API and future signaling shared by Pool.
+    # @private
     module PoolCancellation
+      # Stops admission and requests cooperative cancellation of accepted work.
+      #
+      # All outstanding futures are settled as cancelled. Running jobs receive
+      # the reason through their {TaskContext}; they must call
+      # {TaskContext#checkpoint!} or otherwise observe cancellation to stop.
+      # This method waits for the worker pipeline to exit, so it can wait
+      # indefinitely if running work never cooperates or returns. Repeated
+      # calls are safe and preserve the first cancellation reason.
+      #
+      # Cancelling before {Pool#start} moves the pool directly to `:cancelled`.
+      #
+      # @param reason [Object] reason converted to a string and exposed by
+      #   {CancelledError#reason} and {TaskContext#reason}
+      # @return [Pool] this pool
+      # @see TaskContext
       def cancel(reason: "pool cancelled")
         cancellation_reason = normalize_cancellation_reason(reason)
         futures = prepare_cancellation(cancellation_reason)
@@ -506,6 +627,7 @@ class Ractor
     end
 
     # Resolves pipeline outcomes and applies the selected failure policy.
+    # @private
     module PoolOutcome
       private
 
@@ -540,16 +662,81 @@ class Ractor
       end
     end
 
-    # A bounded pool of persistent Ractor workers. The work block must be
-    # shareable; inputs and results cross Ractor boundaries using Ruby's
-    # normal Ractor message-copying rules.
+    # A bounded pool of persistent Ractor workers for independent CPU jobs.
+    #
+    # Constructing a pool configures it but does not start workers. Call
+    # {#start}, submit work, then call {#shutdown} to drain accepted jobs. Set
+    # `capacity` to control the maximum number of accepted jobs without a
+    # terminal outcome; submissions block at capacity unless given a timeout.
+    #
+    # Work executes in isolated Ractors. The block must be Ractor-shareable.
+    # Inputs and results cross Ractor boundaries using Ruby's normal copying
+    # rules, so all submitted inputs and returned results must be sendable.
+    # An optional second block parameter (or a rest parameter) receives a
+    # {TaskContext} for cooperative cancellation.
+    #
+    # By default, the first job failure fails the pool and cancels other
+    # outstanding futures. Use `on_error: :continue` to isolate each job's
+    # failure to its own future.
+    #
+    # The pool exposes these states through {#state}:
+    # `:initialized`, `:running`, `:stopping`, `:cancelling`, `:cancelled`,
+    # `:stopped`, and `:failed`.
+    #
+    #     pool = Ractor::Forge::Pool.new(size: 4, capacity: 12,
+    #                                    on_error: :continue) do |input|
+    #       transform(input)
+    #     end
+    #     pool.start
+    #     future = pool.submit(input, timeout: 0.25)
+    #     result = future&.value(timeout: 5)
+    #     pool.shutdown
+    #
+    # @see Future
+    # @see TaskContext
+    # @!method cancel(reason: "pool cancelled")
+    #   Stops accepting work and requests cooperative cancellation of accepted
+    #   jobs. All outstanding futures settle as cancelled immediately; running
+    #   jobs receive a signal and must observe their {TaskContext} and return
+    #   before this call finishes. The first reason is retained on repeated
+    #   calls.
+    #
+    #   @param reason [Object] value converted to a string and exposed on
+    #     cancellation errors and task contexts
+    #   @return [Pool] this pool after the pipeline exits
     class Pool
       include PoolAdmission
       include PoolCancellation
       include PoolOutcome
 
+      # Configured number of persistent worker Ractors.
+      #
+      # @return [Integer] worker count specified at construction
       attr_reader :size
 
+      # Creates a configured pool without starting its worker pipeline.
+      #
+      # The work block must be shareable by Ractors. Declare one positional
+      # parameter for ordinary jobs, or a second parameter to receive a
+      # {TaskContext} and support cooperative cancellation.
+      #
+      # @param size [Integer] number of persistent worker Ractors; must be
+      #   positive
+      # @param capacity [Integer] maximum accepted jobs with unsettled futures;
+      #   defaults to twice `size` and must be positive
+      # @param on_error [Symbol] `:fail_fast` (default) to stop the pool after
+      #   the first job error, or `:continue` to isolate job errors. Retries
+      #   are never automatic.
+      # @yield [input] processes one input in a worker Ractor
+      # @yieldparam input [Object] sendable input submitted to the pool
+      # @yieldparam context [TaskContext] optional second or rest argument for
+      #   cooperative cancellation
+      # @yieldreturn [Object] sendable result returned by {Future#value}
+      # @return [Pool] configured pool in the `:initialized` state
+      # @raise [ArgumentError] if size, capacity, or on_error is invalid, or no
+      #   work block is provided
+      # @raise [Ractor::IsolationError] if the work block cannot be shared with
+      #   worker Ractors
       def initialize(size:, capacity: size * 2, on_error: :fail_fast, &work)
         configure(size, capacity, on_error, work)
         initialize_runtime(work)
@@ -587,8 +774,15 @@ class Ractor
       end
       private :configure
 
-      # Starts the worker pipeline. Calling twice, or starting after stop,
-      # raises StateError.
+      # Starts the worker pipeline and waits until it is ready for submissions.
+      #
+      # A pool can only be started once. Use {#shutdown} to drain work or
+      # {#cancel} to request cooperative cancellation.
+      #
+      # @return [Pool] this pool after worker startup succeeds
+      # @raise [StateError] if called outside the `:initialized` state
+      # @raise [StartupError] if worker startup fails; the original exception
+      #   is available as `cause`
       def start
         @mutex.synchronize { start_dispatcher }
 
@@ -601,8 +795,20 @@ class Ractor
         self
       end
 
-      # Blocks when capacity accepted tasks are outstanding. A timeout
-      # returns nil without accepting the task.
+      # Submits one input and returns a future for its result.
+      #
+      # Submission blocks while `capacity` accepted tasks are still
+      # outstanding. A finite timeout bounds that wait; returning `nil` means
+      # the input was not admitted. Inputs are copied or shared according to
+      # Ruby's Ractor message rules.
+      #
+      # @param input [Object] sendable job input
+      # @param timeout [Numeric, nil] maximum time in seconds to wait for an
+      #   admission slot; `nil` waits without a deadline
+      # @return [Future, nil] future for an accepted input, or `nil` on timeout
+      # @raise [ArgumentError] if timeout is negative or not numeric
+      # @raise [StateError] if the pool has not been started
+      # @raise [ClosedError] if the pool no longer accepts submissions
       def submit(input, timeout: nil)
         validate_timeout!(timeout)
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
@@ -612,8 +818,16 @@ class Ractor
         future
       end
 
-      # Stops accepting tasks, processes all accepted tasks, and waits for
-      # the worker pipeline to finish. Safe to call more than once.
+      # Stops accepting tasks, drains accepted work, and joins the pipeline.
+      #
+      # This is a graceful shutdown: jobs already accepted are allowed to
+      # finish. Calling shutdown more than once is safe. A pool shut down before
+      # it is started transitions directly from `:initialized` to `:stopped`.
+      # It waits for accepted work to return; use {#cancel} for cooperative
+      # cancellation instead of draining.
+      #
+      # @return [Pool] this pool after shutdown completes
+      # @see #close
       def shutdown
         @mutex.synchronize do
           if @state == :initialized
@@ -633,12 +847,46 @@ class Ractor
         @dispatcher&.join
         self
       end
+
+      # Alias for {#shutdown}.
+      #
+      # @return [Pool] this pool after shutdown completes
       alias close shutdown
 
+      # The current pool lifecycle state.
+      #
+      # Possible values are `:initialized`, `:running`, `:stopping`,
+      # `:cancelling`, `:cancelled`, `:stopped`, and `:failed`.
+      #
+      # @return [Symbol] current state
       def state
         @mutex.synchronize { @state }
       end
 
+      # Returns an immutable snapshot of pool state and job metrics.
+      #
+      # The returned hash is frozen and contains scalar values from one
+      # pool-state snapshot. `submitted` counts admitted jobs, not timed-out
+      # submission attempts. `active_workers` is maintained by the lifecycle
+      # monitor and may briefly lag a worker transition. `queue_depth` counts
+      # tasks waiting in the Pool's input queue; `in_flight` counts every
+      # accepted task without a terminal outcome, including work in pipeline
+      # links and executing jobs.
+      #
+      # Counter invariant:
+      #
+      #     submitted == completed + failed + cancelled + in_flight
+      #
+      # `completed` counts successful jobs only. Throughput is completed jobs
+      # per elapsed monotonic second since startup began. `average_service_time`
+      # is the mean worker-reported service duration for completed and failed
+      # jobs, in seconds; cancelled jobs are excluded. Before the pool starts,
+      # throughput and average service time are both zero.
+      #
+      # @return [Hash{Symbol => Object}] frozen snapshot with keys:
+      #   `:state`, `:workers`, `:active_workers`, `:queue_depth`,
+      #   `:submitted`, `:completed`, `:failed`, `:cancelled`, `:in_flight`,
+      #   `:throughput_per_second`, and `:average_service_time`
       def metrics
         @mutex.synchronize do
           @metrics.snapshot(
@@ -751,6 +999,7 @@ class Ractor
     end
 
     # Adapts the bounded submission queue to the pipeline's Enumerable source.
+    # @private
     class QueueSource
       def self.for_pool(queue, workers, on_error, acknowledgements, &on_start)
         fail_fast = on_error == :fail_fast

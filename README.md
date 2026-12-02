@@ -2,19 +2,13 @@
 
 Ractor Forge is an experimental bounded CPU job pool for Ruby. It runs a
 shareable work block in persistent Ractor workers, returns a `Future` for each
-submitted job, and drains accepted work during graceful shutdown. The pipeline
+accepted job, and drains accepted work during graceful shutdown. The pipeline
 topology and demand scheduling are provided by
-[`ractor-pipeline`](https://github.com/kanutocd/ractor-pipeline).
+[`ractor-pipeline`](https://github.com/ko1/ractor-pipeline).
 
 Requires Ruby 4.0 or newer. Ruby's Ractor API and this project are experimental.
 CI requires Ruby 4.0.6 and tracks Ruby 4.1 preview as an allowed-to-fail job;
 the suite checks Ractor shareability and task behavior on each CI runtime.
-
-## Development setup
-
-The Gemfile uses the `kanutocd/ractor-pipeline` GitHub fork for development;
-the gemspec records `ractor-pipeline` as a runtime dependency. Run `bin/setup`,
-then `bundle exec rake`.
 
 ## Usage
 
@@ -42,6 +36,10 @@ return `nil` without admitting the task if no slot becomes available:
 future = pool.submit(input, timeout: 0.1)
 raise "pool is busy" unless future
 ```
+
+Cancellation and fail-fast failure can settle a future while its worker code is
+still unwinding. The pool still waits for the worker pipeline to exit before
+`cancel` returns.
 
 `queue_depth` in `metrics` counts only tasks waiting in the Pool's input queue;
 it is distinct from `in_flight`. The current Pool topology has no tee or fan-out,
@@ -72,7 +70,8 @@ startup fails, it joins the dispatcher, settles accepted futures, and raises
 
 The default `on_error: :fail_fast` fails the pool on the first job error. The
 failing future raises `TaskError`; accepted tasks that have not started are
-cancelled, and other outstanding futures raise `CancelledError`. Select
+cancelled, other outstanding futures raise `CancelledError`, and running work
+is signalled to stop cooperatively. Select
 `on_error: :continue`
 to isolate a task error to that future and continue processing later jobs:
 
@@ -93,13 +92,16 @@ for the worker pipeline to exit. It is safe to call repeatedly. `metrics`
 returns a frozen snapshot with `submitted`, `completed`, `failed`, `cancelled`,
 `in_flight`, `active_workers`, and `queue_depth`, plus throughput and average
 service time. `workers` is the configured pool size; `active_workers` counts
-workers currently executing user work; and `queue_depth` counts tasks in the
-Pool input queue. `in_flight` counts accepted tasks without a terminal outcome.
+workers reported as executing user work; the gauge is updated through worker
+lifecycle messages and can briefly lag a transition. `queue_depth` counts
+tasks in the Pool input queue. `in_flight` counts accepted tasks whose futures
+do not yet have a terminal outcome.
 `completed` counts successful tasks; `failed` and `cancelled` count futures
 settled with those outcomes. Throughput is completed tasks divided by elapsed
 monotonic time since `start`. Average service time is the arithmetic mean of
-observed execution times for completed and failed tasks; cancellations are
-excluded. Before start, both rate and average are zero. At each snapshot:
+worker-reported service durations for completed and failed tasks, in seconds;
+cancellations are excluded. Before start, both rate and average are zero. At
+each snapshot:
 
 ```text
 submitted = completed + failed + cancelled + in_flight
@@ -107,10 +109,11 @@ submitted = completed + failed + cancelled + in_flight
 
 ## Cancellation
 
-`shutdown` is a graceful drain. `cancel(reason:)` stops admission, cancels
-accepted tasks that have not started, and signals running work to stop at a
-safe point. It is idempotent and waits for the pipeline to exit. Cancelling a
-pool before `start` moves it directly to `:cancelled`.
+`shutdown` is a graceful drain. `cancel(reason:)` stops admission, settles all
+outstanding futures as cancelled, and signals running work to stop at a safe
+point. It is idempotent and waits for the pipeline to exit, even if futures
+have already settled. Cancelling a pool before `start` moves it directly to
+`:cancelled`.
 
 Existing one-argument work blocks keep working. To cooperate with cancellation,
 declare a second positional argument for the task context:
@@ -131,8 +134,8 @@ pool.cancel(reason: "request no longer needed")
 `TaskContext#cancelled?` polls the request, `#reason` returns its string reason
 after cancellation, and `#checkpoint!` raises `CancellationError` with that
 reason. A context-aware job can also rescue the exception for local cleanup;
-the pool still settles its future as cancelled once it returns. `Future#value`
-raises `CancelledError`, which exposes `#reason`.
+the future is already settled as cancelled, while `cancel` waits for the job to
+return. `Future#value` raises `CancelledError`, which exposes `#reason`.
 
 Cancellation is cooperative for running work. A job that does not check its
 context continues until it returns, so `cancel` and `shutdown` can wait
@@ -145,8 +148,14 @@ contexts after a task error.
 The first version handles independent jobs in one process. It does not restart
 failed workers, retry jobs, or support priorities, keyed routing, or distributed
 execution. The `:continue` error policy is opt-in; retries are not automatic.
-If the pipeline itself fails, outstanding futures fail and the pool enters
-`:failed` state.
+If the pipeline itself fails outside an in-progress cancellation, outstanding
+futures fail and the pool enters `:failed` state.
+
+## Development setup
+
+The Gemfile uses the `kanutocd/ractor-pipeline` GitHub fork for development;
+the gemspec records `ractor-pipeline` as a runtime dependency. Run `bin/setup`,
+then `bundle exec rake`.
 
 ## License
 
