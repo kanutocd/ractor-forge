@@ -58,10 +58,11 @@ it returns `nil` if the task has not completed by then. A task that raises a
 causes `value` to raise `Ractor::Forge::TaskError`, which provides `task_id`,
 `original_class`, and `original_backtrace`.
 
-Pools have explicit states: `:initialized`, `:running`, `:stopping`, `:stopped`,
-and `:failed`. Construction does not start workers. Call `start` before
-submitting jobs. `shutdown` is idempotent; it stops admission and drains
-accepted work. Calling `shutdown` before `start` moves directly to `:stopped`.
+Pools have explicit states: `:initialized`, `:running`, `:stopping`,
+`:cancelling`, `:cancelled`, `:stopped`, and `:failed`. Construction does not
+start workers. Call `start` before submitting jobs. `shutdown` is idempotent;
+it stops admission and drains accepted work. Calling `shutdown` before `start`
+moves directly to `:stopped`.
 Submitting before `start` raises `StateError`; submitting after shutdown starts
 raises `ClosedError`. `close` is an alias for `shutdown`, and `pool.size` returns
 the configured worker count.
@@ -98,14 +99,40 @@ settled with those outcomes. At each snapshot:
 submitted = completed + failed + cancelled + in_flight
 ```
 
-## Cancellation contract
+## Cancellation
 
-Pool cancellation is defined to be cooperative: queued tasks do not start, and
-running tasks receive a cancellation context they can check at safe points.
-`shutdown` remains a graceful drain. This release does not yet expose an
-explicit `Pool#cancel` or task cancellation context. Fail-fast stops pipeline
-work after a job error, but cannot forcibly interrupt arbitrary Ruby code
-already executing.
+`shutdown` is a graceful drain. `cancel(reason:)` stops admission, cancels
+accepted tasks that have not started, and signals running work to stop at a
+safe point. It is idempotent and waits for the pipeline to exit. Cancelling a
+pool before `start` moves it directly to `:cancelled`.
+
+Existing one-argument work blocks keep working. To cooperate with cancellation,
+declare a second positional argument for the task context:
+
+```ruby
+pool = Ractor::Forge::Pool.new(size: 4) do |input, context|
+  input.each_slice(1_000) do |batch|
+    context.checkpoint!
+    process_batch(batch)
+  end
+end
+
+pool.start
+future = pool.submit(input)
+pool.cancel(reason: "request no longer needed")
+```
+
+`TaskContext#cancelled?` polls the request, `#reason` returns its string reason
+after cancellation, and `#checkpoint!` raises `CancellationError` with that
+reason. A context-aware job can also rescue the exception for local cleanup;
+the pool still settles its future as cancelled once it returns. `Future#value`
+raises `CancelledError`, which exposes `#reason`.
+
+Cancellation is cooperative for running work. A job that does not check its
+context continues until it returns, so `cancel` and `shutdown` can wait
+indefinitely for uncooperative work. Ruby cannot forcibly interrupt arbitrary
+code running in a Ractor. Fail-fast uses the same signal to notify active
+contexts after a task error.
 
 ## Current scope
 

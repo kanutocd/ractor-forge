@@ -14,3 +14,5 @@
 - Stress the global capacity bound and blocked submission with a slow single-lane worker.
 - Preserve task identity when result transfer fails, and keep fail-fast queued tasks out of pipeline links so they can be cancelled before execution.
 - Test concurrent task failures, queued cancellation, uncopyable results, and submitters blocked when a failure occurs.
+- Add idempotent `Pool#cancel`, cooperative `TaskContext` checkpoints, cancellation reasons, and cancellation propagation to queued and running tasks.
+- Test cancellation before start, during queued and active work, during fail-fast, and repeated cancellation.
