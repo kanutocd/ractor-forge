@@ -33,14 +33,24 @@ results = futures.map(&:value)
 pool.shutdown
 ```
 
-`capacity` limits all accepted but not yet completed tasks, including work
-already in the pipeline and currently executing. `submit` blocks when that
-limit is reached. Pass `timeout:` to return `nil` instead of waiting for a slot:
+`capacity` limits the number of accepted tasks whose futures have not settled.
+It counts tasks in the Pool queue, in pipeline links, executing, or awaiting
+result delivery. `submit` blocks when that limit is reached. Pass `timeout:` to
+return `nil` without admitting the task if no slot becomes available:
 
 ```ruby
 future = pool.submit(input, timeout: 0.1)
 raise "pool is busy" unless future
 ```
+
+`queue_depth` in `metrics` counts only tasks waiting in the Pool's input queue;
+it is distinct from `in_flight`. The current Pool topology has no tee or fan-out,
+and each input produces one result. The underlying `ractor-pipeline` push links,
+including single-lane links, are individually unbounded, so `queue_depth` can be
+lower than `in_flight` while tasks wait in those links. The global capacity
+limit bounds the number of outstanding tasks across this topology, not their
+combined byte size. A single large input or result can still consume substantial
+memory.
 
 `Future#value` waits for the result. It accepts an optional timeout in seconds;
 it returns `nil` if the task has not completed by then. A task that raises a

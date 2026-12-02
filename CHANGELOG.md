@@ -10,3 +10,5 @@
 - Harden pipeline startup and teardown, joining owned workers and waking submitters when shutdown begins.
 - Raise `StartupError` after partial startup cleanup and settle accepted futures on startup failure.
 - Test partial worker startup, source and terminal failures, and concurrent lifecycle calls.
+- Clarify that capacity bounds outstanding task count across the pipeline, while pipeline push links remain individually unbounded and queue depth reports only the Pool input queue.
+- Stress the global capacity bound and blocked submission with a slow single-lane worker.
