@@ -100,7 +100,7 @@ memory.
 it returns `nil` if the task has not completed by then. A task that raises a
 `StandardError` or a result that cannot be copied across a Ractor boundary
 causes `value` to raise `Ractor::Forge::TaskError`, which provides `task_id`,
-`original_class`, and `original_backtrace`.
+`worker_index`, `original_class`, and `original_backtrace`.
 
 Pools have explicit states: `:initialized`, `:running`, `:stopping`,
 `:cancelling`, `:cancelled`, `:stopped`, and `:failed`. Construction does not
@@ -115,9 +115,12 @@ startup fails, it joins the dispatcher, settles accepted futures, and raises
 `StartupError` with the startup exception as its cause.
 
 The default `on_error: :fail_fast` fails the pool on the first job error. The
-failing future raises `TaskError`; accepted tasks that have not started are
-cancelled, other outstanding futures raise `CancelledError`, and running work
-is signalled to stop cooperatively. Select
+failing future raises `TaskError` with its task and worker identity. Other
+outstanding futures are cancelled, and running work is signalled to stop
+cooperatively. A worker that fails outside ordinary job-error handling is not
+restarted: keyed tasks queued for that worker fail with `TaskError`, while
+other accepted tasks are cancelled because the pipeline has stopped. No job is
+retried automatically. Select
 `on_error: :continue`
 to isolate a task error to that future and continue processing later jobs:
 
@@ -132,6 +135,14 @@ The work block must be Ractor-shareable. Inputs and successful results are sent
 across Ractor boundaries using Ruby's normal copying rules, so results must be
 sendable. The block should perform CPU work and avoid relying on mutable state
 outside its Ractor.
+
+Calling `cancel` stops admission, discards queued work, marks outstanding
+futures cancelled, and signals active task contexts. The call waits for the
+pipeline to exit and each initialized worker resource to be closed by its
+owner. Active blocks must cooperate or return; Forge does not interrupt them.
+Graceful `shutdown` instead drains accepted work before closing worker
+resources. Cleanup errors are reported, and cleanup failures are attached as
+secondary errors when a task failure is already primary.
 
 `shutdown` stops accepting submissions, finishes all accepted tasks, and waits
 for the worker pipeline to exit. It is safe to call repeatedly. `metrics`

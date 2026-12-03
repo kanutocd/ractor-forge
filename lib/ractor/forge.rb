@@ -159,18 +159,22 @@ class Ractor
     # boundary.
     #
     # @attr_reader [Integer] task_id identifier assigned to the submitted job
+    # @attr_reader [Integer, nil] worker_index index of the worker that ran or
+    #   failed to initialize for this task
     # @attr_reader [String] original_class original exception class name
     # @attr_reader [Array<String>, nil] original_backtrace worker backtrace
     class TaskError < Error
-      attr_reader :task_id, :original_class, :original_backtrace
+      attr_reader :task_id, :worker_index, :original_class, :original_backtrace
 
       # Constructed by the pool when a job fails.
       # @private
-      def initialize(task_id, original_class, message, backtrace)
+      def initialize(task_id, original_class, message, backtrace, worker_index: nil)
         @task_id = task_id
+        @worker_index = worker_index
         @original_class = original_class
         @original_backtrace = backtrace
-        super("task #{task_id} failed with #{original_class}: #{message}")
+        worker = " on worker #{worker_index}" if worker_index
+        super("task #{task_id} failed#{worker} with #{original_class}: #{message}")
       end
 
       private :add_secondary_error
@@ -179,16 +183,19 @@ class Ractor
     # Carries task failure details into fail-fast settlement on the dispatcher.
     # @private
     class TaskFailure < StandardError
-      attr_reader :task_id, :original_class, :original_message, :original_backtrace, :service_time
+      attr_reader :task_id, :worker_index, :original_class, :original_message, :original_backtrace, :service_time
 
-      def initialize(task_id, original_class, original_message, original_backtrace, service_time)
+      # rubocop:disable Metrics/ParameterLists
+      def initialize(task_id, worker_index, original_class, original_message, original_backtrace, service_time)
         @task_id = task_id
+        @worker_index = worker_index
         @original_class = original_class
         @original_message = original_message
         @original_backtrace = original_backtrace
         @service_time = service_time
         super("task #{task_id} failed with #{original_class}: #{original_message}")
       end
+      # rubocop:enable Metrics/ParameterLists
     end
     private_constant :TaskFailure
 
@@ -228,9 +235,7 @@ class Ractor
       end
 
       def build_worker_resource_callbacks(resource_config)
-        return [nil, nil] unless resource_config
-
-        [Worker.build_resource_proc(resource_config), Worker.build_closer_proc(resource_config)]
+        [Worker.build_state_proc(resource_config), Worker.build_closer_proc(resource_config)]
       end
     end
 
@@ -333,6 +338,24 @@ class Ractor
     # @private
     class Worker
       Config = Data.define(:work, :context_port, :accepts_context, :resource_enabled)
+      State = Data.define(:worker_index, :resource)
+
+      # Preserves the active task and worker identity when a worker-level
+      # exception escapes ordinary per-job error handling.
+      class Failure < StandardError
+        attr_reader :task_id, :worker_index, :original_class, :original_message, :original_backtrace
+
+        def initialize(task_id, worker_index, error)
+          @task_id = task_id
+          @worker_index = worker_index
+          @original_class = error.class.name || error.class.to_s
+          @original_message = error.message
+          @original_backtrace = error.backtrace
+          super("worker #{worker_index} failed while running task #{task_id}: #{@original_class}: #{@original_message}")
+          set_backtrace(@original_backtrace)
+        end
+      end
+      private_constant :Failure
 
       def self.build_proc(work, context_monitor, accepts_context, resource_enabled)
         config = Config.new(work:, context_port: context_monitor.port, accepts_context:, resource_enabled:)
@@ -341,34 +364,42 @@ class Ractor
         end
       end
 
-      def self.build_resource_proc(config)
+      def self.build_state_proc(config)
         Ractor.shareable_proc do |worker_index|
-          config.factory.call(worker_index)
+          resource = config&.factory&.call(worker_index)
+          State.new(worker_index:, resource:)
         end
       end
 
       def self.build_closer_proc(config)
-        return unless config.closer
+        return unless config&.closer
 
-        Ractor.shareable_proc do |resource|
-          config.closer.call(resource)
+        Ractor.shareable_proc do |state|
+          config.closer.call(state.resource)
         end
       end
 
-      def self.call(config, job, resource = nil)
+      # rubocop:disable Metrics/CyclomaticComplexity
+      def self.call(config, job, state = nil)
         task_id = job.first
         cancellation_port = job[3]
+        worker_index = state&.worker_index || job[4]
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        return cancelled(task_id, started) if cancellation_port.closed?
+        return cancelled(task_id, started, nil, worker_index) if cancellation_port.closed?
 
         worker_control = request_start(config.context_port, task_id, cancellation_port)
         directive = worker_control.receive
-        return cancelled(task_id, started, directive) unless directive == :run
+        return cancelled(task_id, started, directive, worker_index) unless directive == :run
 
-        execute(config, job, worker_control, started, resource)
+        execute(config, job, worker_control, started, state, worker_index)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if e.is_a?(Failure)
+
+        raise Failure.new(task_id, worker_index, e)
       ensure
         notify_finished(config.context_port, task_id) if worker_control
       end
+      # rubocop:enable Metrics/CyclomaticComplexity
 
       def self.request_start(context_port, task_id, cancellation_port)
         worker_control = Ractor::Port.new
@@ -376,24 +407,27 @@ class Ractor
         worker_control
       end
 
-      def self.execute(config, job, worker_control, started, resource)
+      # rubocop:disable Metrics/ParameterLists
+      def self.execute(config, job, worker_control, started, state, worker_index)
         task_id, input, result_port, cancellation_port, = job
+        resource = state&.resource
         context = TaskContext.new(cancellation_port, worker_control, resource:) if config.accepts_context
-        return cancelled(task_id, started) if cancellation_port.closed?
+        return cancelled(task_id, started, nil, worker_index) if cancellation_port.closed?
 
         report_running(config.context_port, task_id)
         result = run_work(config, input, context, resource)
-        return cancelled(task_id, started) if cancellation_port.closed?
+        return cancelled(task_id, started, nil, worker_index) if cancellation_port.closed?
 
         result_port << result
-        [:ok, task_id, nil, nil, nil, elapsed(started)]
+        [:ok, task_id, nil, nil, nil, elapsed(started), worker_index]
       rescue CancellationError => e
-        [:cancelled, task_id, e.reason, nil, nil, elapsed(started)]
+        [:cancelled, task_id, e.reason, nil, nil, elapsed(started), worker_index]
       rescue StandardError => e
-        return cancelled(task_id, started) if cancellation_port.closed?
+        return cancelled(task_id, started, nil, worker_index) if cancellation_port.closed?
 
-        failure(task_id, e, elapsed(started))
+        failure(task_id, e, elapsed(started), worker_index)
       end
+      # rubocop:enable Metrics/ParameterLists
 
       def self.report_running(context_port, task_id)
         context_port << [:running, task_id]
@@ -417,17 +451,17 @@ class Ractor
         nil
       end
 
-      def self.cancelled(task_id, started, reason = nil)
-        [:cancelled, task_id, reason, nil, nil, elapsed(started)]
+      def self.cancelled(task_id, started, reason = nil, worker_index = nil)
+        [:cancelled, task_id, reason, nil, nil, elapsed(started), worker_index]
       end
 
       def self.elapsed(started)
         Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
       end
 
-      def self.failure(task_id, error, duration)
+      def self.failure(task_id, error, duration, worker_index)
         original_class = error.class.name || error.class.to_s
-        [:error, task_id, original_class, error.message, error.backtrace, duration]
+        [:error, task_id, original_class, error.message, error.backtrace, duration, worker_index]
       end
     end
 
@@ -667,6 +701,7 @@ class Ractor
           cancellation_port = Ractor::Port.new
           future = Future.__send__(:new, self, task_id, result_port, cancellation_port)
           @futures[task_id] = future
+          @task_lanes[task_id] = lane
           @metrics.submitted
           @queue.push([task_id, input, result_port, cancellation_port, lane])
           [task_id, future]
@@ -690,6 +725,7 @@ class Ractor
       def release(task_id, status, service_time)
         @mutex.synchronize do
           @metrics.finish(status, service_time) if @futures.delete(task_id)
+          @task_lanes.delete(task_id)
           @capacity_condition.broadcast
         end
       end
@@ -789,15 +825,15 @@ class Ractor
       end
 
       def settle_outcome(future, outcome)
-        status, task_id, value, detail, trace, duration = outcome
+        status, task_id, value, detail, trace, duration, worker_index = outcome
         if status == :ok
           future.__send__(:resolve, future.__send__(:receive_result), service_time: duration)
         elsif status == :cancelled
           future.__send__(:reject, CancelledError.new(value || "task cancelled"), status: :cancelled)
         elsif @on_error == :fail_fast
-          fail_pool(TaskFailure.new(task_id, value, detail, trace, duration))
+          fail_pool(TaskFailure.new(task_id, worker_index, value, detail, trace, duration))
         else
-          error = TaskError.new(task_id, value, detail, trace)
+          error = TaskError.new(task_id, value, detail, trace, worker_index:)
           @mutex.synchronize { @primary_task_error ||= error }
           future.__send__(:reject, error, status: :failed, service_time: duration)
         end
@@ -850,6 +886,7 @@ class Ractor
     #   @param reason [Object] value converted to a string and exposed on
     #     cancellation errors and task contexts
     #   @return [Pool] this pool after the pipeline exits
+    # rubocop:disable Metrics/ClassLength
     class Pool
       include PoolAdmission
       include PoolCancellation
@@ -919,6 +956,7 @@ class Ractor
         @startup_result = :pending
         @next_id = 0
         @futures = {}
+        @task_lanes = {}
       end
       private :initialize_runtime
       private :initialize_lifecycle
@@ -1119,38 +1157,127 @@ class Ractor
 
       def fail_pool(error)
         pending = @mutex.synchronize do
-          if @state == :cancelling
-            @state = :cancelled
-          else
-            @state = :failed
-            @cancel_reason = error.is_a?(TaskFailure) ? "task #{error.task_id} failed" : "pool failed"
-          end
+          transition_after_failure(error)
           @queue.clear
           @queue.close
           @capacity_condition.broadcast
-          @futures.to_a
+          @futures.map { |task_id, future| [task_id, future, @task_lanes[task_id]] }
         end
         futures = pending
-        signal_futures(futures.map(&:last))
+        signal_futures(futures.map { |_task_id, future, _lane| future })
         @context_monitor.cancel(@cancel_reason)
-        futures.each { |task_id, future| reject_after_failure(task_id, future, error) }
+        futures.each { |task_id, future, lane| reject_after_failure(task_id, future, lane, error) }
       end
 
-      def reject_after_failure(task_id, future, error)
-        if error.is_a?(TaskFailure) && error.task_id == task_id
-          task_error = TaskError.new(task_id, error.original_class, error.original_message, error.original_backtrace)
-          @mutex.synchronize { @primary_task_error ||= task_error }
-          future.__send__(:reject, task_error, status: :failed, service_time: error.service_time)
-        elsif error.is_a?(TaskFailure)
-          reason = "task #{error.task_id} failed; pool stopped before this task completed"
-          future.__send__(:reject, CancelledError.new(reason), status: :cancelled)
+      def transition_after_failure(error)
+        if @state == :cancelling
+          @state = :cancelled
         else
-          failure = Error.new("pool failed: #{error.class}: #{error.message}")
-          failure.set_backtrace(error.backtrace)
-          future.__send__(:reject, failure, status: :failed)
+          @state = :failed
+          @cancel_reason = failure_reason(error)
         end
       end
+
+      def failure_reason(error)
+        return task_failure_reason(error) if error.is_a?(TaskFailure)
+
+        worker_index = worker_index_for(error)
+        return "pool failed" unless worker_index
+
+        task_id = worker_task_id_for(error)
+        task = " while task #{task_id} was running" if task_id
+        "worker #{worker_index} failed#{task}"
+      end
+
+      def task_failure_reason(error)
+        worker = " on worker #{error.worker_index}" if error.worker_index
+        "task #{error.task_id} failed#{worker}"
+      end
+
+      def reject_after_failure(task_id, future, lane, error)
+        return reject_after_job_failure(task_id, future, error) if error.is_a?(TaskFailure)
+
+        worker_index = worker_index_for(error)
+        return reject_after_worker_failure(task_id, future, lane, error, worker_index) if worker_index
+
+        failure = Error.new("pool failed: #{error.class}: #{error.message}")
+        failure.set_backtrace(error.backtrace)
+        future.__send__(:reject, failure, status: :failed)
+      end
+
+      def reject_after_job_failure(task_id, future, error)
+        if error.task_id == task_id
+          task_error = TaskError.new(task_id, error.original_class, error.original_message,
+                                     error.original_backtrace, worker_index: error.worker_index)
+          @mutex.synchronize { @primary_task_error ||= task_error }
+          future.__send__(:reject, task_error, status: :failed, service_time: error.service_time)
+        else
+          reason = "#{failure_reason(error)}; pool stopped before this task completed"
+          future.__send__(:reject, CancelledError.new(reason), status: :cancelled)
+        end
+      end
+
+      def reject_after_worker_failure(task_id, future, lane, error, worker_index)
+        if task_id == worker_task_id_for(error) || lane == worker_index
+          task_error = TaskError.new(task_id, failure_class(error), failure_message(error),
+                                     failure_backtrace(error), worker_index:)
+          attach_worker_cleanup_errors(task_error, error)
+          @mutex.synchronize { @primary_task_error ||= task_error }
+          future.__send__(:reject, task_error, status: :failed)
+        else
+          failed_task_id = worker_task_id_for(error)
+          task = " while task #{failed_task_id} was running" if failed_task_id
+          reason = "worker #{worker_index} failed#{task}; pool stopped before this task completed"
+          future.__send__(:reject, CancelledError.new(reason), status: :cancelled)
+        end
+      end
+
+      def attach_worker_cleanup_errors(task_error, error)
+        cleanup_errors = if error.respond_to?(:secondary_errors)
+                           error.secondary_errors
+                         else
+                           error.instance_variable_get(:@secondary_errors)
+                         end
+        Array(cleanup_errors).each do |cleanup_error|
+          task_error.__send__(:add_secondary_error, forge_cleanup_error(cleanup_error))
+        end
+      end
+
+      def forge_cleanup_error(error)
+        return error if error.is_a?(CleanupError)
+
+        CleanupError.new(error.worker_index, error.original_class, error.original_message)
+      end
+
+      def worker_index_for(error)
+        return error.worker_index if error.respond_to?(:worker_index)
+
+        worker_index = error.instance_variable_get(:@ractor_pipeline_worker_index)
+        return worker_index if worker_index
+
+        error.cause.worker_index if error.cause.respond_to?(:worker_index)
+      end
+
+      def worker_task_id_for(error)
+        return error.task_id if error.respond_to?(:task_id)
+
+        input = error.input if error.respond_to?(:input)
+        input.first if input.is_a?(Array) && input.first.is_a?(Integer)
+      end
+
+      def failure_class(error)
+        error.respond_to?(:original_class) ? error.original_class : error.class.name || error.class.to_s
+      end
+
+      def failure_message(error)
+        error.respond_to?(:original_message) ? error.original_message : error.message
+      end
+
+      def failure_backtrace(error)
+        error.respond_to?(:original_backtrace) ? error.original_backtrace : error.backtrace
+      end
     end
+    # rubocop:enable Metrics/ClassLength
 
     # Adapts the bounded submission queue to the pipeline's Enumerable source.
     # @private

@@ -65,6 +65,40 @@ class Ractor::TestForgeLifecycle < Minitest::Test
     pool&.shutdown
   end
 
+  # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+  def test_worker_setup_failure_settles_keyed_future_with_task_and_worker_identity
+    setup_events = Ractor::Port.new
+    factory = Ractor.shareable_proc do |worker_index|
+      if worker_index == 1
+        setup_events << worker_index
+        sleep 0.05
+        raise "setup failed"
+      end
+
+      Object.new
+    end
+    work = Ractor.shareable_proc { |input, _context| input }
+    pool = Ractor::Forge::Pool.new(size: 2, worker_resource: { factory: }, &work)
+    starter = Thread.new { capture_start(pool) }
+    assert_equal 1, setup_events.receive
+    key = (0..100).find { |candidate| candidate.hash.odd? }
+    future = pool.submit(:work, key:)
+
+    startup_error = starter.value
+    assert_instance_of Ractor::Forge::StartupError, startup_error
+    assert_equal 1, startup_error.cause.worker_index
+    task_error = assert_raises(Ractor::Forge::TaskError) { future.value }
+    assert_equal 1, task_error.task_id
+    assert_equal 1, task_error.worker_index
+    assert_equal RuntimeError.name, task_error.original_class
+    assert_match "setup failed", task_error.message
+    assert_equal :failed, pool.state
+    assert_equal 1, pool.metrics[:failed]
+  ensure
+    pool&.shutdown
+  end
+  # rubocop:enable Metrics/AbcSize, Metrics/MethodLength
+
   # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
   def test_worker_resource_is_reused_and_closed_inside_each_owner
     events = Ractor::Port.new
@@ -144,6 +178,7 @@ class Ractor::TestForgeLifecycle < Minitest::Test
     assert_equal [1, "Object"], pool.submit(1).value
 
     error = assert_raises(Ractor::Forge::CleanupError) { pool.shutdown }
+    assert_same error, assert_raises(Ractor::Forge::CleanupError) { pool.shutdown }
     assert_equal 0, error.worker_index
     assert_equal :failed, pool.state
     assert_match "resource close failed", error.message
@@ -174,6 +209,8 @@ class Ractor::TestForgeLifecycle < Minitest::Test
     assert(closed.all? { |event| event[0] == :closed })
     assert(closed.all? { |event| event[2] == event[3] })
     assert_equal :cancelled, pool.state
+    assert_same pool, pool.shutdown
+    assert_same pool, pool.shutdown
   ensure
     shutdown_quietly(pool)
   end

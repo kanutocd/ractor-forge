@@ -50,6 +50,7 @@ class Ractor::TestForgeFailure < Minitest::Test
 
     error = assert_raises(Ractor::Forge::TaskError) { future.value }
     assert_equal 1, error.task_id
+    assert_equal 0, error.worker_index
     assert_includes [TypeError.name, Ractor::Error.name], error.original_class
     assert_match "Proc", error.message
     refute_empty error.original_backtrace
@@ -57,6 +58,48 @@ class Ractor::TestForgeFailure < Minitest::Test
   ensure
     pool&.shutdown
   end
+
+  # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+  def test_failed_worker_fails_its_keyed_queue_without_retrying_or_remapping
+    factory = Ractor.shareable_proc { |_worker_index| Object.new }
+    closer = Ractor.shareable_proc { |_resource| raise "cleanup after worker crash failed" }
+    work = Ractor.shareable_proc do |input, _context|
+      sleep 0.05 if input == :crash
+      raise SystemExit, "worker exited" if input == :crash
+
+      input
+    end
+    pool = Ractor::Forge::Pool.new(
+      size: 2, capacity: 2, worker_resource: { factory:, close: closer }, &work
+    )
+    key = :partition
+    failed = nil
+    queued = nil
+    pool.start
+    failed = pool.submit(:crash, key:)
+    queued = pool.submit(:queued, key:)
+
+    error = assert_raises(Ractor::Forge::TaskError) { failed.value }
+    assert_equal 1, error.task_id
+    assert_equal key.hash % 2, error.worker_index
+    assert_equal SystemExit.name, error.original_class
+    assert_match "worker exited", error.message
+    assert_equal 2, error.secondary_errors.size
+    cleanup_errors = error.secondary_errors
+    all_cleanup_errors = cleanup_errors.all? { |secondary| secondary.is_a?(Ractor::Forge::CleanupError) }
+    assert all_cleanup_errors
+    assert_equal [0, 1], cleanup_errors.map(&:worker_index).sort
+
+    queued_error = assert_raises(Ractor::Forge::TaskError) { queued.value }
+    assert_equal 2, queued_error.task_id
+    assert_equal error.worker_index, queued_error.worker_index
+    assert_equal SystemExit.name, queued_error.original_class
+    assert_equal :failed, pool.state
+    assert_equal({ failed: 2, cancelled: 0, in_flight: 0 }, pool.metrics.slice(:failed, :cancelled, :in_flight))
+  ensure
+    pool&.shutdown
+  end
+  # rubocop:enable Metrics/AbcSize, Metrics/MethodLength
 
   def test_failure_wakes_submitter_waiting_for_capacity
     pool = Ractor::Forge::Pool.new(size: 1, capacity: 1) do |input|
@@ -96,6 +139,7 @@ class Ractor::TestForgeFailure < Minitest::Test
     assert_equal ArgumentError.name, error.original_class
     assert_match "bad input", error.message
     assert_kind_of Integer, error.task_id
+    assert_kind_of Integer, error.worker_index
     refute_empty error.original_backtrace
   end
 

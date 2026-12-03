@@ -7,6 +7,8 @@
 - Add `Pool#submit(key:)` with per-run lane affinity while preserving demand scheduling for keyless submissions.
 - Route keyed work under the global capacity limit and document hot-key saturation, timeout, ordering, and no-resizing semantics.
 - Test keyed affinity, execution order, cross-key concurrency, selected-worker failure, keyless compatibility, shareability validation, and hot-key capacity timeouts.
+- Include worker identity in task failures; fail queued keyed jobs assigned to a failed worker without retrying or remapping them.
+- Define fail-fast and cancellation settlement for queued and active work, and verify cleanup and repeated shutdown behavior across failure paths.
 - Define explicit pool lifecycle states and require `start` before submission.
 - Add `:fail_fast` as the default error policy and preserve `:continue` as an opt-in.
 - Distinguish failed and cancelled futures, and define disjoint terminal metrics.
