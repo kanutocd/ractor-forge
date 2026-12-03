@@ -164,7 +164,7 @@ each snapshot:
 submitted = completed + failed + cancelled + in_flight
 ```
 
-Explore the runnable [examples](examples/README.md) for complete usage scenarios.
+Explore the runnable [examples](examples/README.md) for complete usage scenarios, including [worker-local resource reuse and cleanup](examples/worker_local_resource.rb) and [keyed routing with per-key ordering](examples/keyed_work.rb).
 
 ## Cancellation
 
@@ -201,14 +201,6 @@ context continues until it returns, so `cancel` and `shutdown` can wait
 indefinitely for uncooperative work. Ruby cannot forcibly interrupt arbitrary
 code running in a Ractor. Fail-fast uses the same signal to notify active
 contexts after a task error.
-
-## Current scope
-
-The first version handles independent jobs in one process. It does not restart
-failed workers, retry jobs, or support priorities, keyed routing, or distributed
-execution. The `:continue` error policy is opt-in; retries are not automatic.
-If the pipeline itself fails outside an in-progress cancellation, outstanding
-futures fail and the pool enters `:failed` state.
 
 ## Development setup
 

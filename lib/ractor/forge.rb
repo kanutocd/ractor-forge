@@ -49,7 +49,7 @@ class Ractor
     class StateError < Error; end
 
     # Raised when worker-pipeline startup fails. The original startup exception
-    # is available through Ruby's standard {Exception#cause} method.
+    # is available through Ruby's standard `cause` method.
     class StartupError < Error; end
 
     # Raised when one or more worker resources fail to close.
@@ -916,7 +916,11 @@ class Ractor
       # @param worker_resource [Hash, nil] optional `:factory` callable and
       #   optional `:close` callable, both Ractor-shareable. The factory runs
       #   once in each worker with its zero-based index; its result stays in
-      #   that Ractor and is available as `context.resource`.
+      #   that Ractor and is available as `context.resource`. `start` waits for
+      #   all factories to finish. If setup fails, initialized resources are
+      #   closed in their owners before startup fails. On shutdown or
+      #   cancellation, the closer runs in the owner; cleanup errors are
+      #   reported and do not replace an earlier task error.
       # @raise [ArgumentError] if the resource callables are not shareable or
       #   the work block does not accept a context
       # @yield [input] processes one input in a worker Ractor
@@ -972,8 +976,12 @@ class Ractor
 
       # Starts the worker pipeline and waits until it is ready for submissions.
       #
-      # A pool can only be started once. Use {#shutdown} to drain work or
-      # {#cancel} to request cooperative cancellation.
+      # A pool can only be started once. For resource-enabled pools, this
+      # returns only after every worker has created its local resource. If a
+      # factory fails, already-created resources are closed in their owners,
+      # started workers are joined, and {StartupError} is raised. Use
+      # {#shutdown} to drain work or {#cancel} to request cooperative
+      # cancellation; both paths run each closer in the owning worker.
       #
       # @return [Pool] this pool after worker startup succeeds
       # @raise [StateError] if called outside the `:initialized` state
@@ -1003,7 +1011,9 @@ class Ractor
       # @param input [Object] sendable job input
       # @param key [Object, nil] optional Ractor-shareable affinity key. Keys
       #   with the same stable `hash` are routed to the same worker for this
-      #   pool run; `nil` keeps demand-based scheduling.
+      #   pool run; `nil` keeps demand-based scheduling. Keyed work is FIFO per
+      #   key and is not stolen or remapped. A hot key can leave other workers
+      #   idle; it still consumes the pool-wide capacity while waiting.
       # @param timeout [Numeric, nil] maximum time in seconds to wait for an
       #   admission slot; `nil` waits without a deadline
       # @return [Future, nil] future for an accepted input, or `nil` on timeout
@@ -1028,7 +1038,9 @@ class Ractor
       # finish. Calling shutdown more than once is safe. A pool shut down before
       # it is started transitions directly from `:initialized` to `:stopped`.
       # It waits for accepted work to return; use {#cancel} for cooperative
-      # cancellation instead of draining.
+      # cancellation instead of draining. After work finishes, each resource
+      # closer runs inside its owning worker Ractor. A cleanup failure is
+      # surfaced as {CleanupError}.
       #
       # @return [Pool] this pool after shutdown completes
       # @see #close

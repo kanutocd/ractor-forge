@@ -17,6 +17,8 @@ bundle exec ruby -Ilib examples/demo.rb
 | File | Demonstrates |
 |---|---|
 | [demo.rb](demo.rb) | Futures, capacity limits, timeouts, fail-fast and continue policies, cooperative cancellation, Ractor message copying, CPU work, metrics, and shutdown |
+| [worker_local_resource.rb](worker_local_resource.rb) | Per-worker resource creation, reuse, eager startup readiness, and cleanup in the owning Ractor |
+| [keyed_work.rb](keyed_work.rb) | Stable key affinity, per-key FIFO execution, and simultaneous work on separate key lanes |
 
 The CPU comparison in demo.rb checks that serial and pooled results match.
 Its timing is illustrative and depends on the Ruby version, CPU, and system
