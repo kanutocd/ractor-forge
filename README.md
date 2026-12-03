@@ -1,10 +1,9 @@
 # Ractor Forge
 
-Ractor Forge is an experimental bounded CPU job pool for Ruby. It runs a
-shareable work block in persistent Ractor workers, returns a `Future` for each
-accepted job, and drains accepted work during graceful shutdown. The pipeline
-topology and demand scheduling are provided by
-[`ractor-pipeline`](https://github.com/ko1/ractor-pipeline).
+Ractor Forge is an experimental bounded CPU job pool for Ruby. It provides
+futures, backpressure, worker-local resources, and cooperative cancellation on
+persistent Ractor workers. Pipeline topology and demand-based scheduling come
+from [`ractor-pipeline`](https://github.com/kanutocd/ractor-pipeline).
 
 Requires Ruby 4.0 or newer. Ruby's Ractor API and this project are experimental.
 CI requires Ruby 4.0.6 and tracks Ruby 4.1 preview as an allowed-to-fail job;
