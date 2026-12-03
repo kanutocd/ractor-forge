@@ -26,7 +26,21 @@ class Ractor
   # experimental.
   module Forge
     # Base class for errors exposed by Ractor Forge.
-    class Error < StandardError; end
+    class Error < StandardError
+      # Secondary failures observed while preserving the primary error.
+      # @return [Array<Exception>]
+      def secondary_errors
+        return @secondary_errors.dup.freeze unless @secondary_errors.nil? || @secondary_errors.empty?
+        return cause.secondary_errors if cause.respond_to?(:secondary_errors)
+
+        [].freeze
+      end
+
+      # @private
+      def add_secondary_error(error)
+        (@secondary_errors ||= []) << error
+      end
+    end
 
     # Raised when work is submitted after the pool has stopped accepting jobs.
     class ClosedError < Error; end
@@ -37,6 +51,17 @@ class Ractor
     # Raised when worker-pipeline startup fails. The original startup exception
     # is available through Ruby's standard {Exception#cause} method.
     class StartupError < Error; end
+
+    # Raised when one or more worker resources fail to close.
+    class CleanupError < Error
+      attr_reader :worker_index, :original_class
+
+      def initialize(worker_index, original_class, message)
+        @worker_index = worker_index
+        @original_class = original_class
+        super("worker #{worker_index} resource cleanup failed with #{original_class}: #{message}")
+      end
+    end
 
     # Raised by {Future#value} when that future is cancelled.
     #
@@ -70,7 +95,8 @@ class Ractor
     #
     # A work block receives a context when it declares a second positional
     # parameter or a rest parameter. Check it at safe points; Ractor Forge does
-    # not forcibly interrupt arbitrary Ruby code.
+    # not forcibly interrupt arbitrary Ruby code. Resource-enabled pools also
+    # expose the owning worker's resource through {#resource}.
     #
     #     pool = Ractor::Forge::Pool.new(size: 2) do |input, context|
     #       input.each_slice(1_000) do |batch|
@@ -82,10 +108,16 @@ class Ractor
     # Instances are created by the worker runtime and supplied to the block;
     # applications should not construct them directly.
     class TaskContext
+      # The resource owned by this task's worker, or `nil` for a stateless pool.
+      # It never crosses its owner's Ractor boundary.
+      # @return [Object, nil] worker-local resource
+      attr_reader :resource
+
       # @private
-      def initialize(signal_port, reason_port)
+      def initialize(signal_port, reason_port, resource: nil)
         @signal_port = signal_port
         @reason_port = reason_port
+        @resource = resource
       end
 
       # Whether cancellation has been requested for this job.
@@ -140,6 +172,8 @@ class Ractor
         @original_backtrace = backtrace
         super("task #{task_id} failed with #{original_class}: #{message}")
       end
+
+      private :add_secondary_error
     end
 
     # Carries task failure details into fail-fast settlement on the dispatcher.
@@ -157,6 +191,95 @@ class Ractor
       end
     end
     private_constant :TaskFailure
+
+    # Worker resource option validation shared by Pool construction.
+    # @private
+    module PoolResources
+      ResourceConfig = Data.define(:factory, :closer)
+      private_constant :ResourceConfig
+
+      private
+
+      def validate_worker_resource!(worker_resource, work)
+        return unless worker_resource
+        unless worker_resource.is_a?(Hash) && worker_resource.key?(:factory)
+          raise ArgumentError, "worker_resource must be a Hash with a :factory callable"
+        end
+        unless accepts_context?(work)
+          raise ArgumentError, "worker_resource requires a work block that accepts TaskContext"
+        end
+
+        factory = worker_resource.fetch(:factory)
+        closer = worker_resource[:close]
+        validate_resource_callable!(factory, :factory)
+        validate_resource_callable!(closer, :close) if closer
+        ResourceConfig.new(factory:, closer:)
+      end
+
+      def validate_resource_callable!(callable, name)
+        return if callable.respond_to?(:call) && Ractor.shareable?(callable)
+
+        raise ArgumentError, "worker_resource :#{name} must be callable and Ractor-shareable"
+      end
+
+      def accepts_context?(work)
+        positional = work.parameters.select { |kind, _| %i[req opt].include?(kind) }
+        positional.size > 1 || work.parameters.any? { |kind, _| kind == :rest }
+      end
+
+      def build_worker_resource_callbacks(resource_config)
+        return [nil, nil] unless resource_config
+
+        [Worker.build_resource_proc(resource_config), Worker.build_closer_proc(resource_config)]
+      end
+    end
+
+    # Worker pipeline dispatch and terminal cleanup handling.
+    # @private
+    module PoolDispatch
+      private
+
+      def dispatch
+        run_pipeline
+        mark_dispatch_complete
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        mark_startup_failed(e)
+        handle_dispatch_failure(e)
+      ensure
+        @context_monitor.stop
+      end
+
+      def run_pipeline
+        source = QueueSource.for_pool(@queue, @size, @on_error, @outcome_acks) { mark_started }
+        Ractor::Pipeline.stream(source)
+                        .pipe(lanes: @size, worker_setup: @worker_setup,
+                              worker_teardown: @worker_teardown, &@worker)
+                        .each { |outcome| receive_outcome(outcome) }
+      end
+
+      def mark_dispatch_complete
+        @mutex.synchronize do
+          @state = :cancelled if @state == :cancelling
+          @state = :stopped unless %i[failed cancelled].include?(@state)
+        end
+      end
+
+      def handle_dispatch_failure(error)
+        unless error.is_a?(Ractor::Pipeline::WorkerCleanupError)
+          fail_pool(error)
+          return
+        end
+
+        cleanup_error = CleanupError.new(error.worker_index, error.original_class, error.original_message)
+        primary_task_error = @mutex.synchronize { @primary_task_error }
+        if primary_task_error
+          primary_task_error.__send__(:add_secondary_error, cleanup_error)
+        else
+          @mutex.synchronize { @shutdown_error ||= cleanup_error }
+        end
+        fail_pool(cleanup_error)
+      end
+    end
 
     # Internal counter definitions and immutable snapshot builder.
     # @private
@@ -209,16 +332,30 @@ class Ractor
     # Converts one worker invocation into a compact pipeline outcome.
     # @private
     class Worker
-      Config = Data.define(:work, :context_port, :accepts_context)
+      Config = Data.define(:work, :context_port, :accepts_context, :resource_enabled)
 
-      def self.build_proc(work, context_monitor, accepts_context)
-        config = Config.new(work:, context_port: context_monitor.port, accepts_context:)
-        Ractor.shareable_proc do |job|
-          Ractor::Forge::Worker.call(config, job)
+      def self.build_proc(work, context_monitor, accepts_context, resource_enabled)
+        config = Config.new(work:, context_port: context_monitor.port, accepts_context:, resource_enabled:)
+        Ractor.shareable_proc do |*arguments|
+          Ractor::Forge::Worker.call(config, arguments[0], arguments[1])
         end
       end
 
-      def self.call(config, job)
+      def self.build_resource_proc(config)
+        Ractor.shareable_proc do |worker_index|
+          config.factory.call(worker_index)
+        end
+      end
+
+      def self.build_closer_proc(config)
+        return unless config.closer
+
+        Ractor.shareable_proc do |resource|
+          config.closer.call(resource)
+        end
+      end
+
+      def self.call(config, job, resource = nil)
         task_id = job.first
         cancellation_port = job.last
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -228,7 +365,7 @@ class Ractor
         directive = worker_control.receive
         return cancelled(task_id, started, directive) unless directive == :run
 
-        execute(config, job, worker_control, started)
+        execute(config, job, worker_control, started, resource)
       ensure
         notify_finished(config.context_port, task_id) if worker_control
       end
@@ -239,13 +376,13 @@ class Ractor
         worker_control
       end
 
-      def self.execute(config, job, worker_control, started)
+      def self.execute(config, job, worker_control, started, resource)
         task_id, input, result_port, cancellation_port = job
-        context = TaskContext.new(cancellation_port, worker_control) if config.accepts_context
+        context = TaskContext.new(cancellation_port, worker_control, resource:) if config.accepts_context
         return cancelled(task_id, started) if cancellation_port.closed?
 
         report_running(config.context_port, task_id)
-        result = run_work(config, input, context)
+        result = run_work(config, input, context, resource)
         return cancelled(task_id, started) if cancellation_port.closed?
 
         result_port << result
@@ -262,10 +399,16 @@ class Ractor
         context_port << [:running, task_id]
       end
 
-      def self.run_work(config, input, context)
+      def self.run_work(config, input, context, _resource)
         # Deliver each value on its task-owned port so transfer errors retain
         # the task ID instead of surfacing later as an unattributed pipeline error.
-        config.accepts_context ? config.work.call(input, context) : config.work.call(input)
+        if config.resource_enabled
+          config.work.call(input, context)
+        elsif config.accepts_context
+          config.work.call(input, context)
+        else
+          config.work.call(input)
+        end
       end
 
       def self.notify_finished(context_port, task_id)
@@ -582,6 +725,8 @@ class Ractor
         cancel_futures(futures, cancellation_reason)
         @context_monitor.cancel(cancellation_reason)
         @dispatcher&.join
+        raise @shutdown_error if @shutdown_error
+
         self
       end
 
@@ -653,6 +798,7 @@ class Ractor
           fail_pool(TaskFailure.new(task_id, value, detail, trace, duration))
         else
           error = TaskError.new(task_id, value, detail, trace)
+          @mutex.synchronize { @primary_task_error ||= error }
           future.__send__(:reject, error, status: :failed, service_time: duration)
         end
       end
@@ -708,6 +854,8 @@ class Ractor
       include PoolAdmission
       include PoolCancellation
       include PoolOutcome
+      include PoolDispatch
+      include PoolResources
 
       # Configured number of persistent worker Ractors.
       #
@@ -719,6 +867,7 @@ class Ractor
       # The work block must be shareable by Ractors. Declare one positional
       # parameter for ordinary jobs, or a second parameter to receive a
       # {TaskContext} and support cooperative cancellation.
+      # Resource-enabled pools require that second context parameter.
       #
       # @param size [Integer] number of persistent worker Ractors; must be
       #   positive
@@ -727,6 +876,12 @@ class Ractor
       # @param on_error [Symbol] `:fail_fast` (default) to stop the pool after
       #   the first job error, or `:continue` to isolate job errors. Retries
       #   are never automatic.
+      # @param worker_resource [Hash, nil] optional `:factory` callable and
+      #   optional `:close` callable, both Ractor-shareable. The factory runs
+      #   once in each worker with its zero-based index; its result stays in
+      #   that Ractor and is available as `context.resource`.
+      # @raise [ArgumentError] if the resource callables are not shareable or
+      #   the work block does not accept a context
       # @yield [input] processes one input in a worker Ractor
       # @yieldparam input [Object] sendable input submitted to the pool
       # @yieldparam context [TaskContext] optional second or rest argument for
@@ -737,16 +892,17 @@ class Ractor
       #   work block is provided
       # @raise [Ractor::IsolationError] if the work block cannot be shared with
       #   worker Ractors
-      def initialize(size:, capacity: size * 2, on_error: :fail_fast, &work)
-        configure(size, capacity, on_error, work)
+      def initialize(size:, capacity: size * 2, on_error: :fail_fast, worker_resource: nil, &work)
+        configure(size, capacity, on_error, work, worker_resource)
         initialize_runtime(work)
       end
 
       def initialize_runtime(work)
         @context_monitor = ContextMonitor.new
         @worker = Worker.build_proc(
-          Ractor.shareable_proc(&work), @context_monitor, accepts_context?(work)
+          Ractor.shareable_proc(&work), @context_monitor, accepts_context?(work), !@worker_resource.nil?
         )
+        @worker_setup, @worker_teardown = build_worker_resource_callbacks(@worker_resource)
         @queue = SizedQueue.new(@capacity)
         initialize_lifecycle
         @metrics = Metrics.new(@size)
@@ -766,8 +922,9 @@ class Ractor
       private :initialize_runtime
       private :initialize_lifecycle
 
-      def configure(size, capacity, on_error, work)
+      def configure(size, capacity, on_error, work, worker_resource)
         validate_options!(size, capacity, on_error, work)
+        @worker_resource = validate_worker_resource!(worker_resource, work)
         @size = size
         @capacity = capacity
         @on_error = on_error
@@ -783,6 +940,7 @@ class Ractor
       # @raise [StateError] if called outside the `:initialized` state
       # @raise [StartupError] if worker startup fails; the original exception
       #   is available as `cause`
+      # @raise [CleanupError] if resource teardown fails after successful work
       def start
         @mutex.synchronize { start_dispatcher }
 
@@ -829,22 +987,11 @@ class Ractor
       # @return [Pool] this pool after shutdown completes
       # @see #close
       def shutdown
-        @mutex.synchronize do
-          if @state == :initialized
-            @state = :stopped
-            @queue.close
-            @context_monitor.stop
-            @capacity_condition.broadcast
-            return self
-          end
+        return self if begin_shutdown
 
-          unless %i[stopped failed cancelled cancelling].include?(@state)
-            @state = :stopping
-            @queue.close
-            @capacity_condition.broadcast
-          end
-        end
         @dispatcher&.join
+        raise @shutdown_error if @shutdown_error
+
         self
       end
 
@@ -898,6 +1045,25 @@ class Ractor
 
       private
 
+      def begin_shutdown
+        @mutex.synchronize do
+          if @state == :initialized
+            @state = :stopped
+            @queue.close
+            @context_monitor.stop
+            @capacity_condition.broadcast
+            return true
+          end
+
+          unless %i[stopped failed cancelled cancelling].include?(@state)
+            @state = :stopping
+            @queue.close
+            @capacity_condition.broadcast
+          end
+        end
+        false
+      end
+
       def start_dispatcher
         raise StateError, "cannot start pool in #{@state} state" unless @state == :initialized
 
@@ -922,27 +1088,6 @@ class Ractor
           @startup_condition.wait(@mutex) while @startup_result == :pending
           @startup_error if @startup_result == :failed
         end
-      end
-
-      def accepts_context?(work)
-        positional = work.parameters.select { |kind, _| %i[req opt].include?(kind) }
-        positional.size > 1 || work.parameters.any? { |kind, _| kind == :rest }
-      end
-
-      def dispatch
-        source = QueueSource.for_pool(@queue, @size, @on_error, @outcome_acks) { mark_started }
-        Ractor::Pipeline.stream(source)
-                        .pipe(lanes: @size, &@worker)
-                        .each { |outcome| receive_outcome(outcome) }
-        @mutex.synchronize do
-          @state = :cancelled if @state == :cancelling
-          @state = :stopped unless %i[failed cancelled].include?(@state)
-        end
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        mark_startup_failed(e)
-        fail_pool(e)
-      ensure
-        @context_monitor.stop
       end
 
       def mark_started
@@ -986,6 +1131,7 @@ class Ractor
       def reject_after_failure(task_id, future, error)
         if error.is_a?(TaskFailure) && error.task_id == task_id
           task_error = TaskError.new(task_id, error.original_class, error.original_message, error.original_backtrace)
+          @mutex.synchronize { @primary_task_error ||= task_error }
           future.__send__(:reject, task_error, status: :failed, service_time: error.service_time)
         elsif error.is_a?(TaskFailure)
           reason = "task #{error.task_id} failed; pool stopped before this task completed"

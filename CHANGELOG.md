@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+- Add eager worker-local resource setup and owner-local cleanup through `worker_resource:` and `TaskContext#resource`.
+- Wait for every resource-enabled worker to initialize before `Pool#start` returns; clean up initialized workers after partial startup failure.
+- Surface resource cleanup failures and attach them as secondary errors when a job failure is already primary.
+- Add lifecycle hooks to the `ractor-pipeline` fork and cover resource ownership, reuse, startup, shutdown, cancellation, and cleanup failures.
 - Define explicit pool lifecycle states and require `start` before submission.
 - Add `:fail_fast` as the default error policy and preserve `:continue` as an opt-in.
 - Distinguish failed and cancelled futures, and define disjoint terminal metrics.

@@ -29,6 +29,37 @@ results = futures.map(&:value)
 pool.shutdown
 ```
 
+## Worker-local resources
+
+A pool can create one resource inside each worker Ractor, reuse it for that
+worker's jobs, and close it during shutdown. The factory and optional closer
+must be Ractor-shareable; the resource they create may be unshareable because
+it never leaves its owner. Resource setup is eager, so `start` returns only
+after every worker is ready. Resource-enabled work receives `TaskContext` as
+its second argument and reads the local resource with `context.resource`.
+
+```ruby
+factory = Ractor.shareable_proc do |_worker_index|
+  File.open("input.dat", "rb")
+end
+closer = Ractor.shareable_proc(&:close)
+
+pool = Ractor::Forge::Pool.new(
+  size: 4,
+  worker_resource: { factory:, close: closer }
+) do |record, context|
+  offset, length = record
+  context.resource.seek(offset)
+  context.resource.read(length).bytes.sum
+end
+```
+
+If setup fails, `start` raises `StartupError` after initialized workers are
+cleaned up. A cleanup failure after successful work makes the pool `:failed`
+and raises `CleanupError` from `shutdown`. Cleanup failures are attached as
+secondary errors when a job failure is already primary. Resources remain
+worker-local during graceful shutdown and cooperative cancellation.
+
 `capacity` limits the number of accepted tasks whose futures have not settled.
 It counts tasks in the Pool queue, in pipeline links, executing, or awaiting
 result delivery. `submit` blocks when that limit is reached. Pass `timeout:` to
