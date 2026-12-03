@@ -1,5 +1,6 @@
 ## [Unreleased]
 
+- Add optional Redis and PostgreSQL/pgvector connection examples with local Docker Compose services.
 - Add dependency-free examples for worker-local resource reuse and keyed routing, and document ownership, readiness, cleanup, and affinity limits in the README and YARD API.
 - Add eager worker-local resource setup and owner-local cleanup through `worker_resource:` and `TaskContext#resource`.
 - Wait for every resource-enabled worker to initialize before `Pool#start` returns; clean up initialized workers after partial startup failure.

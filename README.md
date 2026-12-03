@@ -164,7 +164,8 @@ each snapshot:
 submitted = completed + failed + cancelled + in_flight
 ```
 
-Explore the runnable [examples](examples/README.md) for complete usage scenarios, including [worker-local resource reuse and cleanup](examples/worker_local_resource.rb) and [keyed routing with per-key ordering](examples/keyed_work.rb).
+Explore the runnable [examples](examples/README.md) for complete usage scenarios, including [worker-local resource reuse and cleanup](examples/worker_local_resource.rb), [keyed routing](examples/keyed_work.rb), and optional [Redis](examples/redis_connection_pool.rb) and
+[PostgreSQL/pgvector](examples/postgres_connection_pool.rb) integrations.
 
 ## Cancellation
 

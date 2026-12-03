@@ -15,3 +15,9 @@ gem "minitest", "~> 5.16"
 
 gem "rubocop", "~> 1.21"
 gem "yard"
+
+# Optional dependencies used only by examples that connect to local services.
+group :examples, optional: true do
+  gem "pg"
+  gem "redis"
+end
