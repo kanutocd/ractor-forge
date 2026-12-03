@@ -60,6 +60,19 @@ and raises `CleanupError` from `shutdown`. Cleanup failures are attached as
 secondary errors when a job failure is already primary. Resources remain
 worker-local during graceful shutdown and cooperative cancellation.
 
+Pass `key:` to `submit` when related jobs must use the same worker. The key
+must be Ractor-shareable and keep stable `hash` behavior while the pool runs.
+The lane is selected with `key.hash % size`; this mapping is local to that pool
+run. Keyless jobs continue using demand scheduling. A hot key can leave other
+workers idle. All keyed and keyless jobs count against the same global
+`capacity`; when it is full, submission blocks or returns `nil` on timeout,
+even if another worker is idle. The pool does not steal keyed jobs or remap
+keys, and resizing is not supported.
+
+```ruby
+pool.submit([:account, 42], key: 42)
+```
+
 `capacity` limits the number of accepted tasks whose futures have not settled.
 It counts tasks in the Pool queue, in pipeline links, executing, or awaiting
 result delivery. `submit` blocks when that limit is reached. Pass `timeout:` to

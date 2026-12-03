@@ -206,6 +206,137 @@ class Ractor::TestForgeLifecycle < Minitest::Test
     end
   end
 
+  # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
+  def test_keyed_submissions_keep_affinity_and_per_key_order
+    factory = Ractor.shareable_proc { |worker_index| [worker_index, 0] }
+    work = Ractor.shareable_proc do |input, context|
+      context.resource[1] += 1
+      [input, context.resource[0], context.resource[1]]
+    end
+    pool = Ractor::Forge::Pool.new(
+      size: 4, capacity: 32, worker_resource: { factory: }, &work
+    )
+    pool.start
+
+    submissions = 24.times.map do |sequence|
+      key = sequence.even? ? :even : :odd
+      [key, sequence, pool.submit(sequence, key:)]
+    end
+    results = submissions.map { |key, sequence, future| [key, sequence, future.value] }
+
+    %i[even odd].each do |key|
+      rows = results.select { |row| row[0] == key }
+      submitted_sequences = rows.map { |row| row[1] }
+      completed_sequences = rows.map { |row| row[2][0] }
+      assert_equal submitted_sequences, completed_sequences
+      assert_equal 1, rows.map { |row| row[2][1] }.uniq.size
+      executions = rows.map { |row| row[2][2] }
+      assert_equal executions.sort, executions
+      assert_equal key == :even, rows.first[2][1] == :even.hash % 4
+    end
+  ensure
+    pool&.shutdown
+  end
+  # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
+
+  # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
+  def test_different_keys_can_execute_concurrently
+    events = Ractor::Port.new
+    work = Ractor.shareable_proc do |input, context|
+      events << [:started, input, context.resource]
+      forge_busy_wait(10_000_000)
+      events << [:finished, input]
+      input
+    end
+    factory = Ractor.shareable_proc { |worker_index| worker_index }
+    pool = Ractor::Forge::Pool.new(size: 2, worker_resource: { factory: }, &work)
+    left_key = (0..100).find do |left|
+      (left.hash % 2) != ((left + 1).hash % 2)
+    end
+    keys = [left_key, left_key + 1]
+    pool.start
+    futures = keys.each_with_index.map { |key, index| pool.submit(index, key:) }
+
+    observed = 4.times.map { events.receive }
+    started = observed.select { |event| event.first == :started }
+    assert_equal [0, 1], started.map { |event| event[1] }.sort
+    assert_equal keys.map { |key| key.hash % 2 }.sort, started.map { |event| event[2] }.sort
+    assert_equal %i[started started], observed.first(2).map(&:first)
+    assert_equal [0, 1], futures.map(&:value).sort
+  ensure
+    pool&.shutdown
+  end
+  # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
+
+  def test_keyed_job_failure_is_attributed_and_following_same_key_job_runs
+    factory = Ractor.shareable_proc { |worker_index| worker_index }
+    work = Ractor.shareable_proc do |input, context|
+      raise "selected worker failed this job" if input == :fail
+
+      [input, context.resource]
+    end
+    pool = Ractor::Forge::Pool.new(
+      size: 3, on_error: :continue, worker_resource: { factory: }, &work
+    )
+    pool.start
+    failed = pool.submit(:fail, key: :partition)
+    following = pool.submit(:ok, key: :partition)
+
+    error = assert_raises(Ractor::Forge::TaskError) { failed.value }
+    assert_match "selected worker failed this job", error.message
+    assert_equal [:ok, :partition.hash % 3], following.value
+  ensure
+    pool&.shutdown
+  end
+
+  def test_keyed_and_keyless_work_can_share_a_pool
+    factory = Ractor.shareable_proc { |worker_index| worker_index }
+    work = Ractor.shareable_proc { |input, context| [input, context.resource] }
+    pool = Ractor::Forge::Pool.new(size: 3, worker_resource: { factory: }, &work)
+    pool.start
+
+    keyed = pool.submit(:keyed, key: "fixed")
+    keyless = pool.submit(:keyless)
+
+    assert_equal :keyed, keyed.value.first
+    assert_equal :keyless, keyless.value.first
+  ensure
+    pool&.shutdown
+  end
+
+  def test_submit_rejects_non_shareable_keys
+    pool = Ractor::Forge::Pool.new(size: 1) { |input| input }
+    pool.start
+
+    assert_raises(ArgumentError) { pool.submit(:work, key: Object.new) }
+  ensure
+    pool&.shutdown
+  end
+
+  # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+  def test_hot_key_uses_global_capacity_and_submit_timeout
+    factory = Ractor.shareable_proc { |worker_index| worker_index }
+    work = Ractor.shareable_proc do |input, context|
+      forge_busy_wait(10_000_000) if input == :hold
+      [input, context.resource]
+    end
+    pool = Ractor::Forge::Pool.new(
+      size: 3, capacity: 2, worker_resource: { factory: }, &work
+    )
+    pool.start
+    first = pool.submit(:hold, key: :hot)
+    second = pool.submit(:queued, key: :hot)
+
+    assert_nil pool.submit(:timed_out, key: :hot, timeout: 0)
+    assert_equal :hold, first.value.first
+    assert_equal :queued, second.value.first
+    assert_operator first.value.last, :<, 3
+    assert_equal first.value.last, second.value.last
+  ensure
+    pool&.shutdown
+  end
+  # rubocop:enable Metrics/AbcSize, Metrics/MethodLength
+
   # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
   def test_job_failure_remains_primary_when_resource_cleanup_also_fails
     factory = Ractor.shareable_proc { |_worker_index| Object.new }

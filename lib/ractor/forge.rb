@@ -253,7 +253,7 @@ class Ractor
         source = QueueSource.for_pool(@queue, @size, @on_error, @outcome_acks) { mark_started }
         Ractor::Pipeline.stream(source)
                         .pipe(lanes: @size, worker_setup: @worker_setup,
-                              worker_teardown: @worker_teardown, &@worker)
+                              worker_teardown: @worker_teardown, route: @route, &@worker)
                         .each { |outcome| receive_outcome(outcome) }
       end
 
@@ -357,7 +357,7 @@ class Ractor
 
       def self.call(config, job, resource = nil)
         task_id = job.first
-        cancellation_port = job.last
+        cancellation_port = job[3]
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         return cancelled(task_id, started) if cancellation_port.closed?
 
@@ -377,7 +377,7 @@ class Ractor
       end
 
       def self.execute(config, job, worker_control, started, resource)
-        task_id, input, result_port, cancellation_port = job
+        task_id, input, result_port, cancellation_port, = job
         context = TaskContext.new(cancellation_port, worker_control, resource:) if config.accepts_context
         return cancelled(task_id, started) if cancellation_port.closed?
 
@@ -655,7 +655,7 @@ class Ractor
         raise ArgumentError, "timeout must be a non-negative number" unless timeout.is_a?(Numeric) && timeout >= 0
       end
 
-      def register_future(deadline, input)
+      def register_future(deadline, input, lane)
         @mutex.synchronize do
           wait_for_capacity(deadline)
           expired = deadline && deadline <= Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -668,7 +668,7 @@ class Ractor
           future = Future.__send__(:new, self, task_id, result_port, cancellation_port)
           @futures[task_id] = future
           @metrics.submitted
-          @queue.push([task_id, input, result_port, cancellation_port])
+          @queue.push([task_id, input, result_port, cancellation_port, lane])
           [task_id, future]
         end
       end
@@ -903,6 +903,7 @@ class Ractor
           Ractor.shareable_proc(&work), @context_monitor, accepts_context?(work), !@worker_resource.nil?
         )
         @worker_setup, @worker_teardown = build_worker_resource_callbacks(@worker_resource)
+        @route = Ractor.shareable_proc { |job| job[4] }
         @queue = SizedQueue.new(@capacity)
         initialize_lifecycle
         @metrics = Metrics.new(@size)
@@ -953,7 +954,8 @@ class Ractor
         self
       end
 
-      # Submits one input and returns a future for its result.
+      # Submits one input and returns a future for its result. Passing `key:`
+      # routes related inputs to the same worker for this pool run.
       #
       # Submission blocks while `capacity` accepted tasks are still
       # outstanding. A finite timeout bounds that wait; returning `nil` means
@@ -961,16 +963,22 @@ class Ractor
       # Ruby's Ractor message rules.
       #
       # @param input [Object] sendable job input
+      # @param key [Object, nil] optional Ractor-shareable affinity key. Keys
+      #   with the same stable `hash` are routed to the same worker for this
+      #   pool run; `nil` keeps demand-based scheduling.
       # @param timeout [Numeric, nil] maximum time in seconds to wait for an
       #   admission slot; `nil` waits without a deadline
       # @return [Future, nil] future for an accepted input, or `nil` on timeout
       # @raise [ArgumentError] if timeout is negative or not numeric
       # @raise [StateError] if the pool has not been started
       # @raise [ClosedError] if the pool no longer accepts submissions
-      def submit(input, timeout: nil)
+      def submit(input, key: nil, timeout: nil)
         validate_timeout!(timeout)
+        raise ArgumentError, "key must be Ractor-shareable" unless key.nil? || Ractor.shareable?(key)
+
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
-        _, future = register_future(deadline, input)
+        lane = key.nil? ? nil : key.hash % @size
+        _, future = register_future(deadline, input, lane)
         return nil unless future
 
         future
