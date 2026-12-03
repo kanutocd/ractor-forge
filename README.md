@@ -28,6 +28,9 @@ results = futures.map(&:value)
 pool.shutdown
 ```
 
+Explore the runnable [examples](examples/README.md) for complete usage scenarios, including [worker-local resource reuse and cleanup](examples/worker_local_resource.rb), [keyed routing](examples/keyed_work.rb), and optional [Redis](examples/redis_connection_pool.rb) and
+[PostgreSQL/pgvector](examples/postgres_connection_pool.rb) integrations.
+
 ## Worker-local resources
 
 A pool can create one resource inside each worker Ractor, reuse it for that
@@ -163,8 +166,6 @@ each snapshot:
 submitted = completed + failed + cancelled + in_flight
 ```
 
-Explore the runnable [examples](examples/README.md) for complete usage scenarios, including [worker-local resource reuse and cleanup](examples/worker_local_resource.rb), [keyed routing](examples/keyed_work.rb), and optional [Redis](examples/redis_connection_pool.rb) and
-[PostgreSQL/pgvector](examples/postgres_connection_pool.rb) integrations.
 
 ## Cancellation
 
