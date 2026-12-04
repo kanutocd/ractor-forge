@@ -1,7 +1,19 @@
 # Ractor Forge examples
 
 These runnable examples demonstrate the public pool API and its behavior.
-They are small feature demonstrations, not benchmarks.
+The Redis and PostgreSQL examples include one-run serial-versus-pool timings for
+the same fetch-and-process jobs. Treat them as illustrative measurements, not
+benchmarks: results depend on local service latency, warm caches, Ruby, and system
+load. Increase the job counts with `BENCHMARK_JOBS_PER_TENANT` or
+`BENCHMARK_JOBS_PER_LANE` to make timings easier to observe. The PostgreSQL
+example can also generate a larger pgvector table with `BENCHMARK_DATASET_SIZE`;
+seed generation and `ANALYZE` are excluded from the measured times. For example:
+
+~~~sh
+BENCHMARK_DATASET_SIZE=100000 BENCHMARK_JOBS_PER_LANE=30 BUNDLE_WITH=examples bundle exec ruby -Ilib examples/postgres_connection_pool.rb
+~~~
+
+The example removes and recreates only its own `benchmark-*` rows each run.
 
 The feature-tour format is inspired by the [Ractor::Pipeline examples](https://github.com/ko1/ractor-pipeline/tree/master/examples).
 
@@ -48,5 +60,32 @@ The Compose file binds Redis to `127.0.0.1:16379` and PostgreSQL to
 small pgvector dataset from [postgres/init.sql](postgres/init.sql). Use
 `docker compose -f examples/compose.yaml down -v` only when you also want to
 remove the services' stored data.
+
+## Observing PostgreSQL concurrency
+
+Run the PostgreSQL example with enough jobs to keep the workers busy. While it is
+running, query `pg_stat_activity` from another terminal:
+
+~~~sh
+docker compose -f examples/compose.yaml exec -T postgres \
+  psql -U ractor_forge -d ractor_forge_examples \
+  -c "SELECT pid, state, wait_event_type, wait_event FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE 'SELECT id, label, embedding%';"
+~~~
+
+Multiple rows with distinct PIDs in one snapshot show PostgreSQL is executing
+multiple example queries concurrently. An `IO` wait event such as
+`AioIoCompletion` means that backend was waiting for asynchronous I/O at that
+instant.
+
+To inspect the Ruby process's native threads while the example runs:
+
+~~~sh
+ps -L -p "$(pgrep -n -f '[r]uby -Ilib examples/postgres_connection_pool.rb')" \
+  -o pid,tid,psr,pcpu,stat,comm
+~~~
+
+This shows the Ruby/Ractor and support threads, but a thread listing alone does
+not prove simultaneous execution. `%CPU` is averaged over the process lifetime,
+and this example's database query work runs in PostgreSQL backends.
 
 Override `REDIS_URL` or `DATABASE_URL` if you use different local endpoints.

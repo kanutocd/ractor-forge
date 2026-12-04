@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+- Document PostgreSQL and Ruby-thread commands for observing concurrent example execution.
+- Add an opt-in generated pgvector dataset size for larger PostgreSQL example comparisons.
+- Add serial-versus-pool timing comparisons to the Redis and PostgreSQL examples, with configurable job counts.
 - Add optional Redis and PostgreSQL/pgvector connection examples with local Docker Compose services.
 - Add dependency-free examples for worker-local resource reuse and keyed routing, and document ownership, readiness, cleanup, and affinity limits in the README and YARD API.
 - Add eager worker-local resource setup and owner-local cleanup through `worker_resource:` and `TaskContext#resource`.

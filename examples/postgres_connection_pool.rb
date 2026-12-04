@@ -12,7 +12,10 @@ require "pg"
 require "ractor/forge"
 
 WORKERS = 3
-JOBS_PER_LANE = 3
+JOBS_PER_LANE = Integer(ENV.fetch("BENCHMARK_JOBS_PER_LANE", "10"))
+DATASET_SIZE = Integer(ENV.fetch("BENCHMARK_DATASET_SIZE", "0"))
+raise "BENCHMARK_JOBS_PER_LANE must be positive" unless JOBS_PER_LANE.positive?
+raise "BENCHMARK_DATASET_SIZE must be non-negative" if DATASET_SIZE.negative?
 database_url = ENV.fetch(
   "DATABASE_URL",
   "postgres://ractor_forge:ractor_forge@127.0.0.1:15432/ractor_forge_examples"
@@ -21,7 +24,7 @@ database_url = ENV.fetch(
 nearest_vectors_sql = <<~SQL
   SELECT id, label, embedding <-> $1::vector AS distance
   FROM ractor_forge_vectors
-  ORDER BY embedding <-> $1::vector
+  ORDER BY embedding <-> $1::vector, id
   LIMIT 2
 SQL
 
@@ -69,7 +72,48 @@ pool = Ractor::Forge::Pool.new(
 )
 
 begin
+  setup_connection = PG.connect(database_url)
+  begin
+    setup_connection.exec("DELETE FROM ractor_forge_vectors WHERE id LIKE 'benchmark-%'")
+    if DATASET_SIZE.positive?
+      setup_connection.exec_params(<<~SQL, [DATASET_SIZE])
+        INSERT INTO ractor_forge_vectors (id, label, embedding)
+        SELECT
+          'benchmark-' || i,
+          'Benchmark vector ' || i,
+          ('[' ||
+            sin(i::double precision)::text || ',' ||
+            cos(i::double precision)::text || ',' ||
+            sin(i::double precision / 10)::text || ']')::vector(3)
+        FROM generate_series(1, $1::integer) AS series(i)
+      SQL
+    end
+    setup_connection.exec("ANALYZE ractor_forge_vectors")
+    dataset_rows = setup_connection.exec("SELECT count(*) FROM ractor_forge_vectors").first.fetch("count").to_i
+  ensure
+    setup_connection.finish
+  end
+  puts "PostgreSQL dataset: #{dataset_rows} vectors (#{DATASET_SIZE} generated benchmark vectors)"
+
   pool.start
+
+  serial_connection = PG.connect(database_url)
+  serial_started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  serial_results = lane_keys.flat_map do |lane_key|
+    JOBS_PER_LANE.times.map do |sequence|
+      vector = query_vectors[(sequence + lane_keys.index(lane_key)) % query_vectors.size]
+      result = serial_connection.exec_params(nearest_vectors_sql, [vector])
+      neighbors = result.map do |row|
+        [row.fetch("id"), row.fetch("label"), row.fetch("distance").to_f]
+      end
+      result.clear
+      [lane_key, sequence, vector, neighbors]
+    end
+  end
+  serial_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - serial_started_at
+  serial_connection.finish
+
+  pooled_started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   submissions = lane_keys.flat_map do |lane_key|
     JOBS_PER_LANE.times.map do |sequence|
       vector = query_vectors[(sequence + lane_keys.index(lane_key)) % query_vectors.size]
@@ -77,13 +121,23 @@ begin
     end
   end
   results = submissions.map { |_lane_key, _sequence, future| future.value }
+  pooled_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - pooled_started_at
   pool.shutdown
+
+  pooled_results = results.map { |row| [row[0], row[1], row[2], row[6]] }
+  raise "serial and pooled PostgreSQL results differ" unless pooled_results == serial_results
+
+  jobs = submissions.size
+  puts format("PostgreSQL serial: %.4fs (%.1f jobs/s)", serial_elapsed, jobs / serial_elapsed)
+  puts format("PostgreSQL pool:   %.4fs (%.1f jobs/s)", pooled_elapsed, jobs / pooled_elapsed)
+  puts format("Observed serial/pool time ratio: %.2fx", serial_elapsed / pooled_elapsed)
 
   backend_pids = results.map { |row| row[4] }.uniq
   raise "workers did not use distinct PostgreSQL connections" unless backend_pids.size == WORKERS
 
-  puts "PostgreSQL worker-local connection results [lane, sequence, vector, worker, backend PID, uses, neighbors]:"
-  results.each { |result| puts "  #{result.inspect}" }
+  puts "PostgreSQL worker-local connection results [lane, sequence, vector, worker, backend PID, uses, neighbors] (sample):"
+  results.first(5).each { |result| puts "  #{result.inspect}" }
+  puts "  ... #{results.size - 5} more jobs" if results.size > 5
 ensure
   pool.shutdown unless %i[stopped cancelled failed].include?(pool.state)
 end

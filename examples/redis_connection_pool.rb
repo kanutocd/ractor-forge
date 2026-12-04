@@ -12,7 +12,7 @@ require "redis"
 require "ractor/forge"
 
 WORKERS = 2
-JOBS_PER_TENANT = 3
+JOBS_PER_TENANT = Integer(ENV.fetch("BENCHMARK_JOBS_PER_TENANT", "10"))
 redis_url = ENV.fetch("REDIS_URL", "redis://127.0.0.1:16379/0").freeze
 
 tenant_candidates = (0..100).map { |index| "tenant-#{index}".freeze }
@@ -74,13 +74,35 @@ pool = Ractor::Forge::Pool.new(
 
 begin
   pool.start
+
+  serial_client = Redis.new(url: redis_url)
+  serial_started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  serial_results = tenants.flat_map do |tenant|
+    records_by_tenant.fetch(tenant).each_with_index.map do |(key, _payload), sequence|
+      payload = JSON.parse(serial_client.get(key))
+      [tenant, key, sequence, payload.fetch("title"), payload.fetch("body").bytes.sum]
+    end
+  end
+  serial_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - serial_started_at
+  serial_client.close
+
+  pooled_started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   submissions = tenants.flat_map do |tenant|
     records_by_tenant.fetch(tenant).each_with_index.map do |(key, _payload), sequence|
       [tenant, sequence, pool.submit([tenant, key, sequence], key: tenant)]
     end
   end
   results = submissions.map { |_tenant, _sequence, future| future.value }
+  pooled_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - pooled_started_at
   pool.shutdown
+
+  pooled_results = results.map { |row| [row[0], row[1], row[2], row[5], row[6]] }
+  raise "serial and pooled Redis results differ" unless pooled_results == serial_results
+
+  jobs = submissions.size
+  puts format("Redis serial: %.4fs (%.1f jobs/s)", serial_elapsed, jobs / serial_elapsed)
+  puts format("Redis pool:   %.4fs (%.1f jobs/s)", pooled_elapsed, jobs / pooled_elapsed)
+  puts format("Observed serial/pool time ratio: %.2fx", serial_elapsed / pooled_elapsed)
 
   worker_indexes = results.map { |row| row[3] }.uniq
   raise "tenant lanes did not use distinct Redis connections" unless worker_indexes.size == WORKERS
@@ -93,8 +115,9 @@ begin
     raise "#{tenant} jobs did not execute FIFO" unless sequences == (0...JOBS_PER_TENANT).to_a
   end
 
-  puts "Redis worker-local connection results [tenant, key, sequence, worker, uses, title, checksum]:"
-  results.each { |result| puts "  #{result.inspect}" }
+  puts "Redis worker-local connection results [tenant, key, sequence, worker, uses, title, checksum] (sample):"
+  results.first(5).each { |result| puts "  #{result.inspect}" }
+  puts "  ... #{results.size - 5} more jobs" if results.size > 5
 ensure
   pool.shutdown unless %i[stopped cancelled failed].include?(pool.state)
 end
